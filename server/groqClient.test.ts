@@ -102,7 +102,7 @@ describe("GroqClient", () => {
     await expect(new GroqClient("gsk_test").completePacingPlan({ prompt: "Return a JSON pacing plan." })).resolves.toEqual({ weights: [1.2, 0.8] });
 
     const [, request] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(JSON.parse(String(request.body))).toMatchObject({ model: GROQ_VISION_MODEL, reasoning_effort: "none", reasoning_format: "hidden", max_completion_tokens: 500 });
+    expect(JSON.parse(String(request.body))).toMatchObject({ model: GROQ_VISION_MODEL, reasoning_effort: "none", reasoning_format: "hidden", max_completion_tokens: 8_192 });
     expect(JSON.parse(String(request.body))).not.toHaveProperty("response_format");
   });
 
@@ -190,6 +190,13 @@ describe("GroqClient", () => {
     const request = new GroqClient("gsk_test").transcribeAudio({ bytes: new Uint8Array([1, 2, 3]), filename: "narration.wav", mimeType: "audio/wav", timeoutMs: 20 });
 
     await expect(request).rejects.toMatchObject({ status: "unavailable", metadata: { category: "timeout" } });
+  });
+
+  it("keeps the deadline active when headers arrive but the transcript body stalls", async () => {
+    global.fetch = vi.fn(async (_url: string, request: RequestInit) => new Response(new ReadableStream({
+      start(controller) { request.signal?.addEventListener("abort", () => controller.error(request.signal?.reason)); },
+    }), { status: 200 }));
+    await expect(new GroqClient("gsk_test").transcribeAudio({ bytes: new Uint8Array([1]), filename: "whole.mp3", mimeType: "audio/mpeg", timeoutMs: 20 })).rejects.toMatchObject({ metadata: { category: "timeout" } });
   });
 
   it("uses a secure remote audio URL instead of a multipart attachment when one is supplied", async () => {

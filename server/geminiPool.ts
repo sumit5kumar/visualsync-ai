@@ -2,18 +2,10 @@ import { and, eq } from "drizzle-orm";
 import { geminiApiKeys } from "../drizzle/schema";
 import { decryptSecret } from "./crypto";
 import { getDb } from "./db";
-import { GeminiClient, GeminiRequestError, isTransientGeminiFailure, type GeminiClientOptions, type GeminiRequestMetadata } from "./geminiClient";
+import { GeminiClient, GeminiRequestError, type GeminiClientOptions, type GeminiRequestMetadata } from "./geminiClient";
 import { rateLimitCooldownMs } from "./groqRotation";
 
-/**
- * Dynamic Gemini key pool. Works with any number of keys (1, 2, 3, 10, ...):
- * every active key joins the rotation, the least-recently-used eligible key is
- * reserved per request (round-robin), a 429 puts only that key on cooldown and
- * the request moves to the next key, and an invalid key is deactivated.
- * A 503/overloaded failure is model-wide, so it is NOT rotated across keys
- * (the client already retried with backoff + lite-model fallback); the hosted
- * job retries it later instead.
- */
+// LRU rotation handles key-specific failures; the client bounds model-wide retries.
 
 type StoredGeminiKey = typeof geminiApiKeys.$inferSelect;
 export type GeminiPoolStatus = StoredGeminiKey["testStatus"];
@@ -23,12 +15,9 @@ export class GeminiPoolExhaustedError extends Error {
   constructor(message = "No eligible Gemini keys are available. Add a verified Gemini key or wait for a rate-limited key cooldown to expire.", readonly metadata?: GeminiRequestMetadata) { super(message); }
 }
 
-/**
- * How long a Gemini key stays reserved after a successful request, to stay
- * inside the provider's 15-requests-per-minute limit before the pool hands
- * that key to the next caller. 4000 ms guarantees ~15 calls/min/key.
- */
+// Legacy busy-test cooldown imported by db.ts; never applied to successful pool calls.
 export const GEMINI_COOLDOWN_AFTER_REQUEST_MS = 4_000;
+export const GEMINI_OVERLOAD_COOLDOWN_MS = 15_000;
 
 export function isEligibleForGeminiRotation(candidate: GeminiRotationCandidate, now: Date) {
   if (candidate.testStatus === "verified") return !candidate.cooldownUntil || candidate.cooldownUntil <= now;
@@ -44,7 +33,7 @@ export function chooseLeastRecentlyUsedGeminiKey<T extends GeminiRotationCandida
 
 /** Cooldown for a 429: honor the provider's RetryInfo/Retry-After, else exponential 1m→15m by consecutive hits. */
 export function geminiRateLimitCooldownMs(consecutiveRateLimits: number, retryAfterMs?: number) {
-  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) return Math.round(retryAfterMs);
+  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs >= 0) return Math.round(retryAfterMs);
   return rateLimitCooldownMs(consecutiveRateLimits);
 }
 
@@ -54,8 +43,14 @@ export function earliestGeminiCooldownMs(candidates: GeminiRotationCandidate[], 
   return Math.max(0, Math.min(...cooling.map(candidate => candidate.cooldownUntil!.getTime())) - now.getTime());
 }
 
-export function publicGeminiPoolMetadata(key: { id: number; label: string; keyPrefix: string; keySuffix: string }) {
-  return { id: key.id, label: key.label, maskedKey: `${key.keyPrefix}••••••••${key.keySuffix}` };
+export function publicGeminiPoolMetadata(key: { id: number; label: string; keyPrefix: string; keySuffix: string }, client?: Pick<GeminiClient, "lastModelUsed">) {
+  return {
+    id: key.id,
+    label: key.label,
+    maskedKey: `${key.keyPrefix}••••••••${key.keySuffix}`,
+    // The callback can return or spread this key after awaiting a client call.
+    get model(): string | undefined { return client?.lastModelUsed ?? undefined; },
+  };
 }
 
 async function persistBestEffort(action: () => Promise<void>) {
@@ -77,7 +72,12 @@ export async function executeBoundedGeminiRotation<T, Key extends { id: number }
       key = await input.reserve(attemptedIds);
     } catch (error) {
       if (error instanceof GeminiPoolExhaustedError && lastRotatableError) {
-        throw new GeminiPoolExhaustedError(lastRotatableError.status === "quota_limited" ? "Every eligible Gemini key reached a rate or quota limit. The job will retry after the cooldown." : "No remaining Gemini key accepted this request.", error.metadata ?? lastRotatableError.metadata);
+        const exhaustedMessage = lastRotatableError.status === "quota_limited"
+          ? "Every eligible Gemini key reached a rate or quota limit. The job will retry after the cooldown."
+          : lastRotatableError.metadata.httpStatus === 503
+            ? "Every Gemini key hit high demand (503). The job will retry after the cooldown."
+            : "No remaining Gemini key accepted this request.";
+        throw new GeminiPoolExhaustedError(exhaustedMessage, error.metadata ?? lastRotatableError.metadata);
       }
       throw error;
     }
@@ -90,18 +90,17 @@ export async function executeBoundedGeminiRotation<T, Key extends { id: number }
     } catch (error) {
       if (!(error instanceof GeminiRequestError)) throw error;
       await persistBestEffort(() => input.onFailure(key, error));
-      // Key-specific limits and model-wide busy (503/timeout) both cool this
-      // key down and rotate to the next key. Only a genuinely bad request
-      // (400 with client_request) is non-rotatable and thrown immediately.
-      if (isTransientGeminiFailure(error) || error.status === "quota_limited" || error.status === "invalid") {
+      // Rotate on quota/auth failures and on a 503 overload: each key is a separate
+      // Google Cloud project with its own capacity, so a model busy on one key may
+      // still answer on another. Other transients (timeout/network/bad output)
+      // already exhausted the client budget; never sweep the pool for those.
+      if (error.status === "quota_limited" || error.status === "invalid" || error.metadata.httpStatus === 503) {
         lastRotatableError = error;
         continue;
       }
       throw error;
     }
   }
-  // All keys exhausted (unreachable — the loop either returns or throws).
-  throw new GeminiPoolExhaustedError("All Gemini keys failed this request. The job will retry after the cooldown.", lastRotatableError?.metadata);
 }
 
 
@@ -130,10 +129,7 @@ async function reserveNextGeminiKey(userId: number, attemptedIds: ReadonlySet<nu
 async function recordGeminiPoolSuccess(userId: number, keyId: number) {
   const db = await requireDb();
   const now = new Date();
-  // Set a short cooldown after every successful request so this key is the
-  // last candidate chosen on the next rotation pass (~15 req/min pacing).
-  const cooldownUntil = new Date(now.getTime() + GEMINI_COOLDOWN_AFTER_REQUEST_MS);
-  await db.update(geminiApiKeys).set({ testStatus: "verified", cooldownUntil, consecutiveRateLimits: 0, lastUsedAt: now }).where(and(eq(geminiApiKeys.userId, userId), eq(geminiApiKeys.id, keyId)));
+  await db.update(geminiApiKeys).set({ testStatus: "verified", cooldownUntil: null, consecutiveRateLimits: 0, lastUsedAt: now }).where(and(eq(geminiApiKeys.userId, userId), eq(geminiApiKeys.id, keyId)));
 }
 
 async function recordGeminiPoolFailure(userId: number, key: StoredGeminiKey, error: GeminiRequestError) {
@@ -146,23 +142,22 @@ async function recordGeminiPoolFailure(userId: number, key: StoredGeminiKey, err
     return;
   }
   if (error.status === "invalid") {
-    await db.update(geminiApiKeys).set({ testStatus: "invalid", isActive: false, lastFailureAt: now }).where(and(eq(geminiApiKeys.userId, userId), eq(geminiApiKeys.id, key.id)));
+    await db.update(geminiApiKeys).set({ testStatus: "invalid", isActive: false, lastFailureAt: now, cooldownUntil: null }).where(and(eq(geminiApiKeys.userId, userId), eq(geminiApiKeys.id, key.id)));
     return;
   }
-  // Model-wide 503/timeout or a bad request: record the time, give the key a
-  // short cooldown, and clear any stale "unavailable" flag so it stays
-  // eligible for rotation on the next pass.
-  await db.update(geminiApiKeys).set({ testStatus: "verified", lastFailureAt: now, cooldownUntil: new Date(now.getTime() + GEMINI_COOLDOWN_AFTER_REQUEST_MS) }).where(and(eq(geminiApiKeys.userId, userId), eq(geminiApiKeys.id, key.id)));
+  // Only an HTTP 503 adds a transient cooldown; never demote a key for model overload.
+  const cooldownUntil = error.metadata.httpStatus === 503 ? new Date(now.getTime() + GEMINI_OVERLOAD_COOLDOWN_MS) : null;
+  await db.update(geminiApiKeys).set({ testStatus: "verified", lastFailureAt: now, cooldownUntil }).where(and(eq(geminiApiKeys.userId, userId), eq(geminiApiKeys.id, key.id)));
 }
 
-export async function executeWithGeminiRotation<T>(userId: number, operation: (client: GeminiClient, key: { id: number; label: string; maskedKey: string }) => Promise<T>, clientOptions?: GeminiClientOptions) {
+export async function executeWithGeminiRotation<T>(userId: number, operation: (client: GeminiClient, key: ReturnType<typeof publicGeminiPoolMetadata>) => Promise<T>, clientOptions?: GeminiClientOptions) {
   return executeBoundedGeminiRotation({
     reserve: attemptedIds => reserveNextGeminiKey(userId, attemptedIds),
     onSuccess: key => recordGeminiPoolSuccess(userId, key.id),
     onFailure: (key, error) => recordGeminiPoolFailure(userId, key, error),
     operation: async key => {
-      const client = new GeminiClient(decryptSecret({ ciphertext: key.encryptedCiphertext, iv: key.encryptionIv, tag: key.encryptionTag }), undefined, clientOptions);
-      return operation(client, publicGeminiPoolMetadata(key));
+      const client = new GeminiClient(decryptSecret({ ciphertext: key.encryptedCiphertext, iv: key.encryptionIv, tag: key.encryptionTag }), clientOptions?.model, clientOptions);
+      return operation(client, publicGeminiPoolMetadata(key, client));
     },
   });
 }

@@ -1,19 +1,22 @@
 import type { GroqFailureCategory, GroqRequestMetadata } from "./groqClient";
 
-/**
- * Gemini Interactions API configuration. The alias resolves to Google's current
- * supported Flash release, avoiding a hard-coded retired model version.
- */
+// Flash-Lite is primary; Flash is the immediate capacity fallback on a 503.
 export const GEMINI_MODEL = "gemini-flash-lite-latest";
-/**
- * Heavier Flash alias used only after the primary model keeps answering
- * 503/overloaded. A 503 "high demand" is model-wide capacity pressure (not a
- * key problem), so switching keys does not help but switching model usually does.
- * flash-lite is the primary model because it has the higher request rate limits;
- * the fuller flash model is kept purely as a capacity fallback on overload.
- */
+// Stronger Flash used for the narration↔image SYNC step, which needs real
+// reasoning (flash-lite hallucinates IDs and mixes active/passive-style content).
+export const GEMINI_SYNC_MODEL = "gemini-flash-latest";
 export const GEMINI_FALLBACK_MODEL = "gemini-flash-latest";
-export const GEMINI_INTERACTIONS_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/interactions";
+// Lite-only thinking budget. "minimal" is the default; raise it to "low" when a
+// sync run needs a little more reasoning. Full Flash rejects thinkingConfig.
+const THINKING_LEVELS = ["minimal", "low", "medium", "high"] as const;
+export type GeminiThinkingLevel = typeof THINKING_LEVELS[number];
+export const GEMINI_THINKING_LEVEL: GeminiThinkingLevel = (() => {
+  const configured = (process.env.GEMINI_THINKING_LEVEL ?? "").trim().toLowerCase();
+  return (THINKING_LEVELS as readonly string[]).includes(configured) ? configured as GeminiThinkingLevel : "minimal";
+})();
+export const GEMINI_GENERATE_CONTENT_ENDPOINT = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+// Compatibility name; requests now use generateContent, not Interactions.
+export const GEMINI_INTERACTIONS_ENDPOINT = GEMINI_GENERATE_CONTENT_ENDPOINT;
 
 export type GeminiKeyStatus = "verified" | "invalid" | "quota_limited" | "unavailable";
 export type GeminiKeyTestResult = { status: GeminiKeyStatus; message: string; model?: string };
@@ -21,10 +24,107 @@ export type GeminiInlinePart = { mimeType: string; dataBase64: string };
 /** Same shape as Groq metadata so hosted-job retry/backoff logic treats both providers identically. */
 export type GeminiRequestMetadata = GroqRequestMetadata & { model?: string };
 
+/**
+ * Leniently extract the first JSON object or array from Gemini structured text.
+ * Handles: markdown fences, leading/trailing prose, and a bare first-JSON-token
+ * scan. Order of attempts is strict; first valid parse wins.
+ */
+export function parseStructuredGeminiText(text: string): unknown {
+  const trimmed = text.trim();
+  // 1. Direct parse (already clean JSON).
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    /* fall through */
+  }
+  // 2. Strip markdown fences if present.
+  const stripped = trimmed.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+  if (stripped !== trimmed) {
+    try {
+      return JSON.parse(stripped);
+    } catch {
+      /* fall through */
+    }
+  }
+  // 3. Find the first JSON token ('{' or '[') and extract the balanced value from
+  //    there. This prefers the token that appears earliest so a prose-wrapped
+  //    top-level ARRAY ([{...},{...}]) is extracted whole rather than as its
+  //    first nested object.
+  const candidates = [
+    { open: "{", close: "}", at: stripped.indexOf("{") },
+    { open: "[", close: "]", at: stripped.indexOf("[") },
+  ].filter(candidate => candidate.at >= 0).sort((left, right) => left.at - right.at);
+  for (const candidate of candidates) {
+    const value = extractBalanced(stripped, candidate.at, candidate.open, candidate.close);
+    if (value) {
+      try {
+        return JSON.parse(value);
+      } catch {
+        /* fall through to the next candidate */
+      }
+    }
+  }
+  // 4. A global story plan can be cut off by the output-token limit. Recover every
+  //    complete object instead of losing the whole response to one truncated tail.
+  const salvaged = salvageCompleteObjects(stripped);
+  if (salvaged.length) return salvaged;
+  // 5. No valid JSON found — throw to signal the caller to handle it.
+  throw new SyntaxError("No valid JSON found in Gemini response");
+}
+
+/** Collects the balanced top-level objects of a truncated JSON array. */
+function salvageCompleteObjects(text: string): unknown[] {
+  const arrayStart = text.indexOf("[");
+  const objects: unknown[] = [];
+  let index = arrayStart >= 0 ? arrayStart + 1 : 0;
+  while (index < text.length) {
+    const open = text.indexOf("{", index);
+    if (open < 0) break;
+    const balanced = extractBalanced(text, open, "{", "}");
+    if (!balanced) break;
+    try {
+      objects.push(JSON.parse(balanced));
+    } catch {
+      /* a malformed object is dropped, the rest of the plan survives */
+    }
+    index = open + balanced.length;
+  }
+  return objects;
+}
+
+/** Returns a balanced substring of matched open/close delimiters starting at `start`. */
+function extractBalanced(text: string, start: number, open: string, close: string): string | null {
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = start; i < text.length; i++) {
+    const char = text[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (char === "\\") {
+      escape = true;
+      continue;
+    }
+    if (char === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (char === open) depth++;
+    else if (char === close) {
+      depth--;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
 export type GeminiRetryPolicy = {
   /** Attempts per model for transient (5xx / overloaded / network / timeout) failures. */
   maxAttemptsPerModel: number;
-  /** Model tried after the primary model exhausts its transient retries. null disables fallback. */
+  // Model tried immediately on 503, or after other transient retries; null disables fallback.
   fallbackModel: string | null;
   baseDelayMs: number;
   maxDelayMs: number;
@@ -42,39 +142,32 @@ export const DEFAULT_GEMINI_RETRY_POLICY: GeminiRetryPolicy = {
   requestTimeoutMs: 45_000,
 };
 
-type InteractionContent =
-  | { type: "text"; text: string }
-  | { type: "audio"; mime_type: string; data: string }
-  | { type: "image"; mime_type: string; data: string };
+type GenerateContentPart = { text: string } | { inlineData: { mimeType: string; data: string } };
 
-type InteractionResponse = {
-  steps?: Array<{
-    type?: string;
-    content?: Array<{ type?: string; text?: string }>;
+type GenerateContentResponse = {
+  modelVersion?: string;
+  candidates?: Array<{
+    finishReason?: string;
+    content?: { parts?: Array<{ text?: string; thought?: boolean }> };
   }>;
 };
 
 type GeminiErrorPayload = { error?: { message?: string; status?: string; details?: Array<{ "@type"?: string; retryDelay?: string; reason?: string }> } } | null;
 
-export type InteractionRequest = {
-  model: string;
-  input: string | InteractionContent[];
-  store: false;
-  generation_config: {
-    max_output_tokens: number;
-    /** Reasoning intensity: "low" minimizes internal thinking. Analysis and pacing
-     *  tasks here are extraction/classification, not deep reasoning, so thinking is
-     *  kept at its lowest documented level to save output budget and latency. */
-    thinking_level?: "low";
-    /** Disables separate thought summaries; only model_output text is consumed. */
-    thinking_summaries?: "none";
-  };
-  response_format?: {
-    type: "text";
-    mime_type: "application/json";
-    schema: { type: "object"; additionalProperties: true };
+export type GenerateContentRequest = {
+  contents: Array<{ role: "user"; parts: GenerateContentPart[] }>;
+  generationConfig: {
+    temperature: number;
+    maxOutputTokens: number;
+    // Current Gemini models take thinking_level (minimal/low/high), not the old
+    // numeric thinking_budget; sending thinkingBudget returns HTTP 400.
+    thinkingConfig?: { thinkingLevel: GeminiThinkingLevel };
+    responseMimeType?: "application/json";
   };
 };
+
+// Compatibility type for callers of buildInteractionRequest.
+export type InteractionRequest = GenerateContentRequest;
 
 export class GeminiRequestError extends Error {
   constructor(message: string, readonly status: GeminiKeyStatus, readonly metadata: GeminiRequestMetadata = { durationMs: 0, category: "unknown" }) {
@@ -113,7 +206,7 @@ export function classifyGeminiError(statusCode: number, payload: GeminiErrorPayl
   if (statusCode === 408 || statusCode === 504) return new GeminiRequestError("Gemini timed out while processing this request.", "unavailable", metadata("timeout"));
   if (statusCode >= 500) {
     const overloaded = statusCode === 503 || /overload|high demand|UNAVAILABLE/i.test(`${message} ${providerStatus}`);
-    return new GeminiRequestError(overloaded ? "Gemini is experiencing high demand (503). The request was retried and will be retried again automatically." : (message || "Gemini returned a server error."), "unavailable", metadata("server_error"));
+    return new GeminiRequestError(overloaded ? "Gemini is experiencing high demand (503). Please retry shortly." : (message || "Gemini returned a server error."), "unavailable", metadata("server_error"));
   }
   return new GeminiRequestError(message || "Gemini rejected this request.", "unavailable", metadata("client_request"));
 }
@@ -133,53 +226,50 @@ export function geminiBackoffDelayMs(attempt: number, policy: GeminiRetryPolicy,
   return Math.round(exponential / 2 + random() * (exponential / 2));
 }
 
-function toInteractionContent(part: GeminiInlinePart): InteractionContent {
-  if (part.mimeType.startsWith("audio/")) {
-    return { type: "audio", mime_type: part.mimeType, data: part.dataBase64 };
+function toGenerateContentPart(part: GeminiInlinePart): GenerateContentPart {
+  if (part.mimeType.startsWith("audio/") || part.mimeType.startsWith("image/")) {
+    return { inlineData: { mimeType: part.mimeType, data: part.dataBase64 } };
   }
-  if (part.mimeType.startsWith("image/")) {
-    return { type: "image", mime_type: part.mimeType, data: part.dataBase64 };
-  }
-  throw new GeminiRequestError(`Unsupported Interactions API media type: ${part.mimeType}`, "unavailable", { durationMs: 0, category: "client_request" });
+  throw new GeminiRequestError(`Unsupported Gemini media type: ${part.mimeType}`, "unavailable", { durationMs: 0, category: "client_request" });
 }
 
-export function buildInteractionRequest(
-  model: string,
+export function buildGenerateContentRequest(
   prompt: string,
   inlineParts: GeminiInlinePart[] = [],
   structured = false,
   maxOutputTokens?: number,
-): InteractionRequest {
-  const request: InteractionRequest = {
-    model,
-    input: inlineParts.length > 0 ? [{ type: "text", text: prompt }, ...inlineParts.map(toInteractionContent)] : prompt,
-    store: false,
-    // The current Flash model can consume a small budget before emitting a text step.
-    // 1024 tokens was verified against a live key; 8 tokens returned an incomplete interaction.
-    // Analysis and pacing here are extraction/classification tasks, so internal
-    // thinking is kept at its lowest documented level and summaries are disabled.
-    generation_config: { max_output_tokens: maxOutputTokens ?? (structured ? 8192 : 1024), thinking_level: "low", thinking_summaries: "none" },
+  model?: string,
+): GenerateContentRequest {
+  // thinkingLevel "minimal" is supported only by the *-lite models; the numeric
+  // thinkingBudget field and the non-lite Flash both reject it with HTTP 400, so
+  // omit thinkingConfig for the fallback model instead of erroring the request.
+  const liteThinking = !model || model.includes("lite");
+  return {
+    contents: [{ role: "user", parts: [{ text: prompt }, ...inlineParts.map(toGenerateContentPart)] }],
+    generationConfig: {
+      temperature: 0.1,
+      maxOutputTokens: maxOutputTokens ?? (structured ? 8192 : 1024),
+      ...(liteThinking ? { thinkingConfig: { thinkingLevel: GEMINI_THINKING_LEVEL } } : {}),
+      ...(structured ? { responseMimeType: "application/json" as const } : {}),
+    },
   };
-
-  if (structured) {
-    request.response_format = {
-      type: "text",
-      mime_type: "application/json",
-      schema: { type: "object", additionalProperties: true },
-    };
-  }
-  return request;
 }
 
-export function extractInteractionText(payload: InteractionResponse): string {
-  return payload.steps
-    ?.filter(step => step.type === "model_output")
-    .flatMap(step => step.content ?? [])
-    .filter(content => content.type === "text")
-    .map(content => content.text ?? "")
+// Retain the public builder signature; generateContent selects its model in the URL.
+export function buildInteractionRequest(model: string, prompt: string, inlineParts: GeminiInlinePart[] = [], structured = false, maxOutputTokens?: number): InteractionRequest {
+  return buildGenerateContentRequest(prompt, inlineParts, structured, maxOutputTokens, model);
+}
+
+export function extractGenerateContentText(payload: GenerateContentResponse): string {
+  // Candidates are alternative answers, not consecutive chunks; ignore thought parts.
+  return payload.candidates?.[0]?.content?.parts
+    ?.filter(part => !part.thought && typeof part.text === "string")
+    .map(part => part.text)
     .join("")
     .trim() ?? "";
 }
+
+export const extractInteractionText = extractGenerateContentText;
 
 const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
@@ -187,6 +277,7 @@ export type GeminiClientOptions = {
   retryPolicy?: Partial<GeminiRetryPolicy>;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
+  model?: string;
 };
 
 export type GeminiInteractionOptions = { structured?: boolean; maxOutputTokens?: number };
@@ -204,51 +295,56 @@ export class GeminiClient {
     this.random = options.random ?? Math.random;
   }
 
-  private async sendOnce(model: string, prompt: string, inlineParts: GeminiInlinePart[], options: GeminiInteractionOptions): Promise<unknown> {
+  private async sendOnce(model: string, prompt: string, inlineParts: GeminiInlinePart[], options: GeminiInteractionOptions, timeoutMs: number): Promise<{ value: unknown; model: string }> {
     const startedAt = Date.now();
-    let response: Response;
+    const body = JSON.stringify(buildGenerateContentRequest(prompt, inlineParts, options.structured ?? false, options.maxOutputTokens, model));
+    const endpoint = GEMINI_GENERATE_CONTENT_ENDPOINT.replace(GEMINI_MODEL, encodeURIComponent(model.replace(/^models\//, "")));
+    const signal = AbortSignal.timeout(timeoutMs);
     try {
-      response = await fetch(GEMINI_INTERACTIONS_ENDPOINT, {
+      const response = await fetch(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "x-goog-api-key": this.apiKey,
         },
-        body: JSON.stringify(buildInteractionRequest(model, prompt, inlineParts, options.structured ?? false, options.maxOutputTokens)),
-        signal: AbortSignal.timeout(this.policy.requestTimeoutMs),
+        body,
+        signal,
       });
+      signal.throwIfAborted();
+      const payload = await response.json().catch(error => {
+        signal.throwIfAborted();
+        if (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) throw error;
+        if (!response.ok) return null;
+        throw new GeminiRequestError("Gemini returned malformed response JSON.", "unavailable", { httpStatus: response.status, durationMs: Date.now() - startedAt, category: "server_error", model });
+      });
+      signal.throwIfAborted();
+      const durationMs = Date.now() - startedAt;
+      if (!response.ok) throw classifyGeminiError(response.status, payload as GeminiErrorPayload, response.headers.get("retry-after"), durationMs, model);
+
+      const content = (payload ?? {}) as GenerateContentResponse;
+      const actualModel = typeof content.modelVersion === "string" && content.modelVersion.trim() ? content.modelVersion : model;
+      const metadata: GeminiRequestMetadata = { httpStatus: response.status, durationMs, category: "unknown", model: actualModel };
+      const text = extractGenerateContentText(content);
+      if (!text && content.candidates?.[0]?.finishReason === "MAX_TOKENS") {
+        throw new GeminiRequestError("Gemini did not complete the response before its output budget was exhausted. Please retry.", "unavailable", metadata);
+      }
+      if (!text) throw new GeminiRequestError("Gemini returned no usable content for this response.", "unavailable", metadata);
+      if (!options.structured) return { value: text, model: actualModel };
+
+      try {
+        return { value: parseStructuredGeminiText(text), model: actualModel };
+      } catch {
+        // Preserve tolerant parsing and bounded retries for malformed structured output.
+        throw new GeminiRequestError("Gemini returned malformed structured JSON.", "unavailable", { ...metadata, category: "server_error" });
+      }
     } catch (error) {
-      const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      if (error instanceof GeminiRequestError) throw error;
+      const timedOut = signal.aborted || (error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"));
       throw new GeminiRequestError(timedOut ? "Gemini timed out while processing this request." : "Gemini could not be reached for this request.", "unavailable", { durationMs: Date.now() - startedAt, category: timedOut ? "timeout" : "network_failure", model });
-    }
-    const durationMs = Date.now() - startedAt;
-
-    if (!response.ok) {
-      const errorPayload = (await response.json().catch(() => null)) as GeminiErrorPayload;
-      throw classifyGeminiError(response.status, errorPayload, response.headers.get("retry-after"), durationMs, model);
-    }
-
-    const payload = (await response.json()) as InteractionResponse & { status?: string };
-    const text = extractInteractionText(payload);
-    if (!text && payload.status === "incomplete") {
-      throw new GeminiRequestError("Gemini did not complete the interaction before its output budget was exhausted. Please retry.", "unavailable", { httpStatus: response.status, durationMs, category: "unknown", model });
-    }
-    if (!text) throw new GeminiRequestError("Gemini returned no usable content for this interaction.", "unavailable", { httpStatus: response.status, durationMs, category: "unknown", model });
-    if (!options.structured) return text;
-
-    try {
-      return JSON.parse(text);
-    } catch {
-      throw new GeminiRequestError("Gemini returned malformed structured JSON.", "unavailable", { httpStatus: response.status, durationMs, category: "client_request", model });
     }
   }
 
-  /**
-   * Runs one interaction with the 503 stability policy:
-   * transient failures retry on the primary model with jittered backoff, then on
-   * the fallback model. Key-specific failures (invalid key, 429 quota) are thrown
-   * immediately so the key pool can rotate/cool down that key.
-   */
+  // Keep the public method; 503 skips directly to fallback, other transients use bounded backoff.
   async createInteraction(prompt: string, inlineParts: GeminiInlinePart[] = [], options: GeminiInteractionOptions = {}): Promise<unknown> {
     const deadline = Date.now() + this.policy.totalBudgetMs;
     const models = [this.model, ...(this.policy.fallbackModel && this.policy.fallbackModel !== this.model ? [this.policy.fallbackModel] : [])];
@@ -256,10 +352,23 @@ export class GeminiClient {
     for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
       const model = models[modelIndex];
       for (let attempt = 1; attempt <= this.policy.maxAttemptsPerModel; attempt += 1) {
+        const remainingMs = deadline - Date.now();
+        if (remainingMs <= 0) break;
         try {
-          const result = await this.sendOnce(model, prompt, inlineParts, options);
-          this.lastModelUsed = model;
-          return result;
+          const attemptTimeoutMs = Math.min(this.policy.requestTimeoutMs, remainingMs);
+          // Hard guard: a stalled response body can leave fetch's abort signal
+          // unable to settle response.json(), hanging the whole job. Race a hard
+          // timer so a stuck attempt always rejects (then retries) instead of
+          // holding the lease forever.
+          const result = await Promise.race([
+            this.sendOnce(model, prompt, inlineParts, options, attemptTimeoutMs),
+            new Promise<never>((_, reject) => {
+              const timer = setTimeout(() => reject(new GeminiRequestError("Gemini request stalled past its timeout.", "unavailable", { durationMs: attemptTimeoutMs, category: "timeout", model })), attemptTimeoutMs + 5_000);
+              timer.unref?.();
+            }),
+          ]);
+          this.lastModelUsed = result.model;
+          return result.value;
         } catch (error) {
           if (!isTransientGeminiFailure(error)) {
             // A missing fallback alias must not hide the real primary-model 503.
@@ -268,27 +377,25 @@ export class GeminiClient {
           }
           lastTransient = error as GeminiRequestError;
           const isLastAttemptForModel = attempt >= this.policy.maxAttemptsPerModel;
-          if (isLastAttemptForModel) break;
+          if (lastTransient.metadata.httpStatus === 503 || isLastAttemptForModel) break;
           const delay = geminiBackoffDelayMs(attempt, this.policy, lastTransient.metadata.retryAfterMs, this.random);
-          if (Date.now() + delay >= deadline) break;
+          if (Date.now() + delay >= deadline) throw lastTransient;
           await this.sleep(delay);
         }
       }
       if (Date.now() >= deadline) break;
     }
-    throw lastTransient ?? new GeminiRequestError("Gemini is currently unavailable.", "unavailable", { durationMs: 0, category: "server_error" });
+    throw lastTransient ?? new GeminiRequestError("Gemini request time budget was exhausted.", "unavailable", { durationMs: this.policy.totalBudgetMs, category: "timeout", model: this.model });
   }
 
   async testKey(): Promise<GeminiKeyTestResult> {
     try {
-      // Retry transient 503s with backoff and the lite fallback model. A single
-      // high-demand blip must not make a valid key look "busy" on the Test
-      // button; only an exhausted retry budget surfaces as unavailable.
       await this.createInteraction("Respond with exactly OK.");
-      return { status: "verified", message: `Gemini API key verified with ${this.lastModelUsed ?? this.model} through the Interactions API.` };
+      const model = this.lastModelUsed ?? this.model;
+      return { status: "verified", message: `Gemini API key verified with ${model} through the generateContent API.`, model };
     } catch (error) {
       if (error instanceof GeminiRequestError) {
-        if (isTransientGeminiFailure(error)) return { status: "unavailable", message: "Gemini servers are busy right now (high demand). This key was NOT rejected — the pool will rotate to another key automatically." };
+        if (isTransientGeminiFailure(error)) return { status: "unavailable", message: "Gemini is temporarily unavailable. This key was NOT rejected — please retry shortly." };
         return { status: error.status, message: error.message };
       }
       return { status: "unavailable", message: "Gemini could not be reached for this key test." };

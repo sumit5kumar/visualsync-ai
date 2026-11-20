@@ -1,15 +1,21 @@
 import { and, eq } from "drizzle-orm";
-import { mediaAssets, projects, timelineApprovals, timelineSegments } from "../drizzle/schema";
+import crypto from "node:crypto";
+import { mediaAssets, projects, timelineApprovals, timelineGenerationJobs, timelineSegments } from "../drizzle/schema";
 import { GROQ_TRANSCRIPTION_MODEL, GROQ_VISION_MODEL, GroqRequestError } from "./groqClient";
 import { getDb } from "./db";
 import { executeWithGroqRotation, GroqPoolExhaustedError } from "./groqPool";
 import { executeWithGeminiRotation, GeminiPoolExhaustedError } from "./geminiPool";
 import { GeminiRequestError } from "./geminiClient";
 import { isTranscriptionProviderId, isVisionSyncProviderId, type TranscriptionProviderId, type VisionSyncProviderId } from "./providerSelection";
-import { DeepgramTranscriptionAdapter, LocalFasterWhisperAdapter, TranscriptionProviderError, localWhisperConfig, type ProviderTranscript, type TranscriptionAudioInput } from "./transcriptionProviders";
+import { DeepgramTranscriptionAdapter, LocalFasterWhisperAdapter, TranscriptionProviderError, localWhisperConfig, normalizeDeepgramResponse, type DeepgramResponse, type ProviderTranscript, type TranscriptionAudioInput } from "./transcriptionProviders";
+import { DEEPGRAM_ASYNC_MIN_DURATION_MS, deepgramAsyncBaseUrl, submitDeepgramAsyncTranscription, type DeepgramPending } from "./deepgramAsync";
 import { GEMINI_MODEL, type GeminiRequestMetadata } from "./geminiClient";
+import { translateWithMicrosoftPool } from "./microsoftTranslatorClient";
+import { translateWithGoogle } from "./googleTranslate";
 import { ABSOLUTE_MIN_IMAGE_DURATION_MS, buildGlobalReadableImageDurations, MIN_READABLE_IMAGE_DURATION_MS, resolveReadableMinimumDuration, type ReadableHoldMode } from "./readablePacing";
-import { buildDirectAnchorPacingPrompt, buildPointAnchoredPacingItems, collectMissingPointNumbers, computeAnchorBoundaries, fallbackProportionalAnchors, formatPacingVisualScene, parseAndSanitizeAnchors, sanitizeFinalAnchorSequence, splitTranscriptIntoSentenceLines, type PacingBatchItem } from "./sentenceAnchors";
+import { buildDirectAnchorPacingPrompt, buildPointAnchoredPacingItems, collectMissingPointNumbers, computeAnchorBoundaries, fallbackProportionalAnchors, formatPacingVisualScene, narrationTextForRange, parseAndSanitizeAnchors, sanitizeFinalAnchorSequence, splitTranscriptIntoSentenceLines, type PacingBatchItem } from "./sentenceAnchors";
+import { buildBatchImageAnalysisPrompt, buildSingleImageAnalysisPrompt, normalizeImageAnalysisFields } from "./imageAnalysisSchema";
+import { buildFullStorySyncPrompt, ORDERED_SINGLE_CALL_MAX_IMAGES, parseStoryPlacements, rescueRemainingStoryPlacements, resolveNaturalContinuousTimeline, StorySyncOutputError, STORY_SYNC_CHUNK_IMAGES, type StorySyncMode, type StoryImage, type StoryPlacement } from "./fullStorySync";
 import { storageGetSignedUrl } from "./storage";
 import { validateTimeline } from "./timelineValidation";
 import { buildSemanticWeightedTimeline, type SemanticAssignment, type SemanticImage, type SemanticTranscriptSegment } from "./semanticTimeline";
@@ -138,11 +144,13 @@ async function transcribeNarrationForProvider(userId: number, projectId: number,
 // vision + global-context sync. Everything below is provider-agnostic over the
 // same image catalog + transcript shape; only the LLM call and batch size differ.
 
-export const GEMINI_BATCH_IMAGES_PER_REQUEST = 12;
-// Semantic weighted sync does NOT batch for Gemini: Gemini's 1M-token input
-// budget means the FULL image catalog + FULL transcript go in ONE request and
-// only the small assignment JSON (within GEMINI_MAX_OUTPUT_TOKENS) comes back.
-const GEMINI_MAX_OUTPUT_TOKENS = 8_192;
+export const GEMINI_BATCH_IMAGES_PER_REQUEST = 100;
+// Gemini's 1M-token input budget means the FULL image catalog + FULL transcript
+// go in ONE request. gemini-flash-lite-latest (Gemini 3.5 Flash-Lite) supports a
+// 65,536-token output ceiling; with the compact {i,line,why} sync schema (~28
+// tokens/image) a single call carries hundreds of images. The cap is a ceiling,
+// not a target — the model still emits only the placements it needs.
+const GEMINI_MAX_OUTPUT_TOKENS = 65_536;
 
 function visionSyncProviderModel(provider: VisionSyncProviderId) {
   return provider === "GEMINI_FLASH" ? GEMINI_MODEL : GROQ_VISION_MODEL;
@@ -152,14 +160,7 @@ type VisionProviderKey = { label: string; maskedKey: string };
 
 /** Asks Gemini to analyze up to GEMINI_BATCH_IMAGES_PER_REQUEST inline images in ONE request. */
 export function buildGeminiBatchImageAnalysisPrompt(count: number): string {
-  return [
-    `Analyze ${count} images for a narration-driven video.`,
-    "Return ONLY a JSON object with a single \"images\" key whose value is a JSON array containing exactly one object per image, in the SAME order as the images were provided.",
-    "Each object in the images array must contain only these string fields: sceneDescription, subjects, setting, mood, relevance.",
-    "Describe visible actions, characters, emotions, objects, on-screen text, and environment in detail.",
-    "Do not skip, merge, or reorder any image. Every image must produce exactly one object.",
-    "Example shape: {\"images\":[{\"sceneDescription\":\"...\",\"subjects\":\"...\",\"setting\":\"...\",\"mood\":\"...\",\"relevance\":\"...\"}]}",
-  ].join("\n");
+  return buildBatchImageAnalysisPrompt(count);
 }
 
 /** Extracts the per-image array from either a bare JSON array or a single-key object wrapper. */
@@ -186,7 +187,7 @@ export function parseGeminiBatchImageAnalysis(value: unknown, count: number): Ar
 
 async function analyzeImagesWithGeminiBatch(userId: number, images: Array<{ sequence: number | null; filename: string; dataBase64: string }>): Promise<Array<{ analysis: Record<string, unknown>; key: VisionProviderKey }>> {
   const parts = images.map(image => ({ mimeType: "image/jpeg", dataBase64: image.dataBase64 }));
-  const run = await executeWithGeminiRotation(userId, async (client, key) => ({ value: await client.analyzeImageBatch(parts, buildGeminiBatchImageAnalysisPrompt(images.length), GEMINI_MAX_OUTPUT_TOKENS), key }));
+  const run = await executeWithGeminiRotation(userId, async (client, key) => ({ value: await client.analyzeImageBatch(parts, buildGeminiBatchImageAnalysisPrompt(images.length), GEMINI_MAX_OUTPUT_TOKENS), key }), { retryPolicy: { requestTimeoutMs: 120_000, totalBudgetMs: 180_000 } });
   let records: Array<Record<string, unknown>>;
   try {
     records = parseGeminiBatchImageAnalysis(run.value, images.length);
@@ -362,7 +363,7 @@ const MP3_MAX_CHUNK_BYTES = 1_536 * 1024;
 const MP3_OVERLAP_DURATION_MS = 4_000;
 const HOSTED_STORAGE_READ_TIMEOUT_MS = 20_000;
 const MAX_ACTIVE_PACING_QUALITY_RETRIES = 1;
-const MAX_VISUAL_CATALOG_SCENE_CHARS = 300;
+const MAX_VISUAL_CATALOG_SCENE_CHARS = 600;
 const ORDERED_PACING_PLAN_VERSION = 3;
 
 /** Old anchors must not index a recovered or re-transcribed word-boundary grid. */
@@ -373,7 +374,7 @@ export function prepareOrderedPacingWorkState(state: TimelineGenerationWorkState
 
 export function buildBoundedPacingBatches<T>(items: T[], batchSize = MAX_PACING_IMAGES_PER_REQUEST) { const batches: T[][] = []; for (let index = 0; index < items.length; index += batchSize) batches.push(items.slice(index, index + batchSize)); return batches; }
 
-function formatRichVisualScene(analysis: Record<string, unknown> | null | undefined): string {
+export function formatRichVisualScene(analysis: Record<string, unknown> | null | undefined): string {
   if (!analysis || typeof analysis !== "object") return "Visual scene";
   const parts: string[] = [];
   const pushPart = (label: string, val: unknown) => {
@@ -385,11 +386,16 @@ function formatRichVisualScene(analysis: Record<string, unknown> | null | undefi
         : String(val).trim();
     if (text) parts.push(label ? `${label}:${text}` : text);
   };
-  pushPart("", analysis.sceneDescription);
-  pushPart("Subjects", analysis.subjects);
-  pushPart("Setting", analysis.setting);
-  pushPart("Mood", analysis.mood);
+  // On-screen text and meaning are the strongest sync anchors, so they lead;
+  // mood/subject/setting follow (kept for big projects where they disambiguate
+  // images that share a scene). The 600-char cap now rarely truncates anything.
+  pushPart("Text", analysis.keywords);
   pushPart("Context", analysis.relevance);
+  pushPart("", analysis.sceneDescription);
+  pushPart("Action", analysis.action);
+  pushPart("Mood", analysis.mood);
+  pushPart("Subject", analysis.subject ?? analysis.subjects);
+  pushPart("Setting", analysis.setting);
   return parts.join(" | ").replace(/\s+/g, " ").trim().slice(0, MAX_VISUAL_CATALOG_SCENE_CHARS) || "Visual scene";
 }
 
@@ -441,8 +447,34 @@ export function parseLineTranslations(value: unknown, lines: SemanticTranscriptS
   return lines.map((line, index) => ({ ...line, text: byIndex.get(index) ?? line.text.trim() }));
 }
 
+async function translateLinesWithMicrosoftTranslator(userId: number, chunk: SemanticTranscriptSegment[]): Promise<SemanticTranscriptSegment[] | null> {
+  const translated = await translateWithMicrosoftPool(userId, chunk.map(line => ({ text: line.text.trim() })));
+  if (!translated || translated.length !== chunk.length) return null;
+  // Line-correspondence invariant: each output line keeps the same start/end
+  // as its input line; only the text changes to English. A skipped/empty
+  // translation keeps the original (Hindi) text so matching degrades
+  // gracefully to cross-lingual instead of hard-failing.
+  return chunk.map((line, index) => ({ ...line, text: translated[index]?.text || line.text.trim() }));
+}
+
+async function translateLinesWithGoogle(lines: SemanticTranscriptSegment[]): Promise<SemanticTranscriptSegment[] | null> {
+  const translated = await translateWithGoogle(lines.map(line => ({ text: line.text.trim() })));
+  if (!translated || translated.length !== lines.length) return null;
+  return lines.map((line, index) => ({ ...line, text: translated[index]?.text || line.text.trim() }));
+}
+
 async function translateSemanticLinesToEnglish(userId: number, provider: VisionSyncProviderId, lines: SemanticTranscriptSegment[]): Promise<SemanticTranscriptSegment[]> {
   if (!lines.length) return lines;
+  // Try the user's Microsoft Translator key pool first (dedicated, cheap, no
+  // output-token cost). When no eligible key exists it returns null.
+  const msResult = await translateLinesWithMicrosoftTranslator(userId, lines);
+  if (msResult) return msResult;
+
+  // Google Translate fallback (keyless, free public endpoint). Keeps translation
+  // off the vision-model output budget even when no Microsoft key is configured.
+  const googleResult = await translateLinesWithGoogle(lines);
+  if (googleResult) return googleResult;
+
   // Gemini translates the whole grid in one request; Groq's structured JSON has
   // a small output budget so it is translated in small chunks (via the
   // completeSemanticSyncPlan path, which has a 1500-token budget and a tolerant
@@ -452,7 +484,7 @@ async function translateSemanticLinesToEnglish(userId: number, provider: VisionS
   for (const chunk of chunks) {
     const prompt = translationPrompt(chunk);
     const run = provider === "GEMINI_FLASH"
-      ? await executeWithGeminiRotation(userId, async (client, key) => ({ value: await client.generateJson(prompt, [], GEMINI_MAX_OUTPUT_TOKENS), key }))
+      ? await executeWithGeminiRotation(userId, async (client, key) => ({ value: await client.generateJson(prompt, [], GEMINI_MAX_OUTPUT_TOKENS), key }), { retryPolicy: { requestTimeoutMs: 240_000, totalBudgetMs: 300_000 } })
       : await executeWithGroqRotation(userId, async (client, key) => ({ value: await client.completeSemanticSyncPlan({ prompt, timeoutMs: 20_000 }), key }));
     translated.push(...parseLineTranslations(unwrapSemanticPlanValue(run.value), chunk));
   }
@@ -817,7 +849,7 @@ export async function processProjectWithGlobalReadablePacing(userId: number, pro
     const imageAnalyses = new Array<{ image: typeof images[number]; analysis: Record<string, unknown> }>(images.length);
     const visionProviderLabel = resolvedVisionProvider === "GEMINI_FLASH" ? "gemini" : "groq";
     const visionModelLabel = resolvedVisionProvider === "GEMINI_FLASH" ? GEMINI_MODEL : GROQ_VISION_MODEL;
-    const visionImagePrompt = "Analyze this image for a narration-driven video. Return JSON with sceneDescription, subjects, setting, mood, and relevance. Describe visible actions, characters, emotions, objects, text, and environment in detail.";
+    const visionImagePrompt = buildSingleImageAnalysisPrompt();
     const pendingSlots: Array<{ index: number; image: typeof images[number] }> = [];
     for (let index = 0; index < images.length; index += 1) {
       const image = images[index];
@@ -950,13 +982,25 @@ export async function processProjectWithGlobalReadablePacing(userId: number, pro
   await db.update(projects).set({ processingStage: "finalizing", processingStageStartedAt: new Date() }).where(eq(projects.id, projectId));
   await db.transaction(async transaction => { await transaction.delete(timelineSegments).where(eq(timelineSegments.projectId, projectId)); await transaction.insert(timelineSegments).values(rebuilt.map(segment => ({ ...segment, projectId, confidence: String(segment.confidence), candidateImagesJson: { provider: "groq", model: GROQ_VISION_MODEL, pacingProviderKeyLabel: pacingProviderKey?.label ?? null, pacingProviderKeyMasked: pacingProviderKey?.maskedKey ?? null, allImagesRequired: true, minReadableDurationMs: minimumDurationMs, holdMode: project.readableHoldMode ?? "MIN_2_SECONDS", pacingMethod: pacingRescued ? "sentence-boundary-fallback" : pacingItems ? "point-anchored" : "direct-sentence-anchored" } }))); await transaction.insert(timelineApprovals).values({ projectId, userId, status: "revoked", approvedAt: null }).onDuplicateKeyUpdate({ set: { userId, status: "revoked", approvedAt: null } }); await transaction.update(projects).set({ status: "timeline_ready", workerState: "ready", processingStage: "idle", processingStartedAt: null, processingStageStartedAt: null }).where(eq(projects.id, projectId)); });
   return { imageCount: rebuilt.length, minimumDurationMs, validation };
-  } catch (error) { await db.update(projects).set({ status: "failed", workerState: "error", processingStage: "failed", processingStageStartedAt: new Date() }).where(eq(projects.id, projectId)); throw error; } }  export type TimelineGenerationWorkState = { pacingPlanVersion?: number; preflightComplete?: boolean; firstDispatchAtMs?: number; pacingWeights?: number[]; pacingAnchors?: number[]; pacingAnchorHints?: Array<number | null>; nextPacingBatch?: number; pacingProviderKeyLabel?: string | null; pacingProviderKeyMasked?: string | null; pacingQualityRetries?: number; semanticAssignments?: SemanticAssignment[]; nextSemanticBatch?: number; semanticProviderKeyLabel?: string | null; semanticProviderKeyMasked?: string | null; };
+  } catch (error) { await db.update(projects).set({ status: "failed", workerState: "error", processingStage: "failed", processingStageStartedAt: new Date() }).where(eq(projects.id, projectId)); throw error; } }  export type TimelineGenerationWorkState = { pacingPlanVersion?: number; preflightComplete?: boolean; firstDispatchAtMs?: number; pacingWeights?: number[]; pacingAnchors?: number[]; pacingAnchorHints?: Array<number | null>; nextPacingBatch?: number; pacingProviderKeyLabel?: string | null; pacingProviderKeyMasked?: string | null; pacingQualityRetries?: number; semanticAssignments?: SemanticAssignment[]; nextSemanticBatch?: number; semanticProviderKeyLabel?: string | null; semanticProviderKeyMasked?: string | null; storyPlacements?: StoryPlacement[]; storyEnglishLines?: Array<{ start: number; end: number; text: string }>; storyCursor?: number; storyQualityRetries?: number; storyProviderKeyLabel?: string | null; storyProviderKeyMasked?: string | null; deepgramPending?: DeepgramPending; };
   export type TimelineGenerationSliceResult = { stage: "transcribing" | "analyzing_images" | "building_timeline" | "completed"; workState: TimelineGenerationWorkState; };
-  export function normalizeTimelineGenerationWorkState(value: unknown): TimelineGenerationWorkState { if (!value || typeof value !== "object") return {}; const record = value as Record<string, unknown>; return { pacingPlanVersion: Number.isInteger(record.pacingPlanVersion) ? Number(record.pacingPlanVersion) : undefined, preflightComplete: record.preflightComplete === true, firstDispatchAtMs: Number.isFinite(record.firstDispatchAtMs) ? Number(record.firstDispatchAtMs) : undefined, pacingWeights: Array.isArray(record.pacingWeights) ? record.pacingWeights.map(Number).filter(Number.isFinite) : [], pacingAnchors: Array.isArray(record.pacingAnchors) ? record.pacingAnchors.map(Number).filter(Number.isFinite) : [], pacingAnchorHints: Array.isArray(record.pacingAnchorHints) ? record.pacingAnchorHints.map(item => (Number.isFinite(item) && Number(item) > 0 ? Number(item) : null)) : [], nextPacingBatch: Number.isInteger(record.nextPacingBatch) && Number(record.nextPacingBatch) >= 0 ? Number(record.nextPacingBatch) : 0, pacingProviderKeyLabel: typeof record.pacingProviderKeyLabel === "string" ? record.pacingProviderKeyLabel : null, pacingProviderKeyMasked: typeof record.pacingProviderKeyMasked === "string" ? record.pacingProviderKeyMasked : null, pacingQualityRetries: Number.isInteger(record.pacingQualityRetries) && Number(record.pacingQualityRetries) >= 0 ? Number(record.pacingQualityRetries) : 0, semanticAssignments: Array.isArray(record.semanticAssignments) ? record.semanticAssignments.map(item => { const value = item && typeof item === "object" ? item as Record<string, unknown> : {}; return { sequence: Number(value.sequence), segmentIndex: Number(value.segmentIndex), weight: Number(value.weight) }; }).filter(item => Number.isFinite(item.sequence) && Number.isFinite(item.segmentIndex) && Number.isFinite(item.weight)) : [], nextSemanticBatch: Number.isInteger(record.nextSemanticBatch) && Number(record.nextSemanticBatch) >= 0 ? Number(record.nextSemanticBatch) : 0, semanticProviderKeyLabel: typeof record.semanticProviderKeyLabel === "string" ? record.semanticProviderKeyLabel : null, semanticProviderKeyMasked: typeof record.semanticProviderKeyMasked === "string" ? record.semanticProviderKeyMasked : null, }; }  export async function processProjectTimelineSlice(userId: number, projectId: number, savedWorkState?: unknown): Promise<TimelineGenerationSliceResult> { const db = await getDb(); if (!db) throw new Error("Database storage is not available."); const [project] = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userId))).limit(1); if (!project?.audioDurationMs) throw new Error("Select and upload the narration before processing this project."); const assets = await db.select().from(mediaAssets).where(and(eq(mediaAssets.projectId, projectId), eq(mediaAssets.userId, userId))); const narration = assets.find(asset => asset.assetType === "narration"); const images = assets.filter(asset => asset.assetType === "image").sort((left, right) => (left.sequenceNumber ?? 0) - (right.sequenceNumber ?? 0)); if (!narration || !images.length) throw new Error("Select and upload one narration and at least one image before processing."); const workState = normalizeTimelineGenerationWorkState(savedWorkState);
+  function normalizeDeepgramPending(value: unknown): DeepgramPending | undefined { if (!value || typeof value !== "object") return undefined; const p = value as Record<string, unknown>; const requestId = String(p.requestId ?? ""); const token = String(p.token ?? ""); const mp3Key = String(p.mp3Key ?? ""); const submittedAtMs = Number(p.submittedAtMs); const fallbackRetryAtMs = Number(p.fallbackRetryAtMs); if (!requestId || !token || !mp3Key || !Number.isFinite(submittedAtMs) || !Number.isFinite(fallbackRetryAtMs)) return undefined; return { requestId, token, mp3Key, submittedAtMs, fallbackRetryAtMs }; }
+  export function normalizeTimelineGenerationWorkState(value: unknown): TimelineGenerationWorkState { if (!value || typeof value !== "object") return {}; const record = value as Record<string, unknown>; return { pacingPlanVersion: Number.isInteger(record.pacingPlanVersion) ? Number(record.pacingPlanVersion) : undefined, preflightComplete: record.preflightComplete === true, firstDispatchAtMs: Number.isFinite(record.firstDispatchAtMs) ? Number(record.firstDispatchAtMs) : undefined, pacingWeights: Array.isArray(record.pacingWeights) ? record.pacingWeights.map(Number).filter(Number.isFinite) : [], pacingAnchors: Array.isArray(record.pacingAnchors) ? record.pacingAnchors.map(Number).filter(Number.isFinite) : [], pacingAnchorHints: Array.isArray(record.pacingAnchorHints) ? record.pacingAnchorHints.map(item => (Number.isFinite(item) && Number(item) > 0 ? Number(item) : null)) : [], nextPacingBatch: Number.isInteger(record.nextPacingBatch) && Number(record.nextPacingBatch) >= 0 ? Number(record.nextPacingBatch) : 0, pacingProviderKeyLabel: typeof record.pacingProviderKeyLabel === "string" ? record.pacingProviderKeyLabel : null, pacingProviderKeyMasked: typeof record.pacingProviderKeyMasked === "string" ? record.pacingProviderKeyMasked : null, pacingQualityRetries: Number.isInteger(record.pacingQualityRetries) && Number(record.pacingQualityRetries) >= 0 ? Number(record.pacingQualityRetries) : 0, semanticAssignments: Array.isArray(record.semanticAssignments) ? record.semanticAssignments.map(item => { const value = item && typeof item === "object" ? item as Record<string, unknown> : {}; return { sequence: Number(value.sequence), segmentIndex: Number(value.segmentIndex), weight: Number(value.weight) }; }).filter(item => Number.isFinite(item.sequence) && Number.isFinite(item.segmentIndex) && Number.isFinite(item.weight)) : [], nextSemanticBatch: Number.isInteger(record.nextSemanticBatch) && Number(record.nextSemanticBatch) >= 0 ? Number(record.nextSemanticBatch) : 0, semanticProviderKeyLabel: typeof record.semanticProviderKeyLabel === "string" ? record.semanticProviderKeyLabel : null, semanticProviderKeyMasked: typeof record.semanticProviderKeyMasked === "string" ? record.semanticProviderKeyMasked : null, storyPlacements: Array.isArray(record.storyPlacements) ? record.storyPlacements.map(item => { const p = item && typeof item === "object" ? item as Record<string, unknown> : {}; return { sequence: Number(p.sequence), startLine: Number(p.startLine), endLine: Number(p.endLine), matchedAudioPhrase: String(p.matchedAudioPhrase ?? ""), sceneTransitionReason: String(p.sceneTransitionReason ?? "") }; }).filter(p => Number.isInteger(p.sequence) && Number.isInteger(p.startLine) && Number.isInteger(p.endLine)) : [], storyEnglishLines: Array.isArray(record.storyEnglishLines) ? record.storyEnglishLines.map(item => { const v = item && typeof item === "object" ? item as Record<string, unknown> : {}; return { start: Number(v.start), end: Number(v.end), text: String(v.text ?? "") }; }).filter(v => Number.isFinite(v.start) && Number.isFinite(v.end)) : undefined, storyCursor: Number.isInteger(record.storyCursor) && Number(record.storyCursor) >= 0 ? Number(record.storyCursor) : 0, storyQualityRetries: Number.isInteger(record.storyQualityRetries) && Number(record.storyQualityRetries) >= 0 ? Number(record.storyQualityRetries) : 0, storyProviderKeyLabel: typeof record.storyProviderKeyLabel === "string" ? record.storyProviderKeyLabel : null, storyProviderKeyMasked: typeof record.storyProviderKeyMasked === "string" ? record.storyProviderKeyMasked : null, deepgramPending: normalizeDeepgramPending(record.deepgramPending), }; }  export async function processProjectTimelineSlice(userId: number, projectId: number, savedWorkState?: unknown, onCheckpoint?: (workState: TimelineGenerationWorkState) => Promise<void>): Promise<TimelineGenerationSliceResult> { const db = await getDb(); if (!db) throw new Error("Database storage is not available."); const [project] = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userId))).limit(1); if (!project?.audioDurationMs) throw new Error("Select and upload the narration before processing this project."); const assets = await db.select().from(mediaAssets).where(and(eq(mediaAssets.projectId, projectId), eq(mediaAssets.userId, userId))); const narration = assets.find(asset => asset.assetType === "narration"); const images = assets.filter(asset => asset.assetType === "image").sort((left, right) => (left.sequenceNumber ?? 0) - (right.sequenceNumber ?? 0)); if (!narration || !images.length) throw new Error("Select and upload one narration and at least one image before processing."); const workState = normalizeTimelineGenerationWorkState(savedWorkState);
   const resolvedVisionProvider: VisionSyncProviderId = isVisionSyncProviderId(project.visionSyncProvider) ? project.visionSyncProvider : "GROQ";
   if (narration.analysisState !== "analyzed") {
     const projectTranscriptionProvider: TranscriptionProviderId = isTranscriptionProviderId(project.transcriptionProvider) ? project.transcriptionProvider : "GROQ_WHISPER";
     if (projectTranscriptionProvider !== "GROQ_WHISPER") {
+      // Long Deepgram recordings use remote-URL submission + the async Callback
+      // feature (no chunking): pushing a large body synchronously trips a
+      // front-end 408 before processing finishes. The job waits in
+      // waiting_for_retry until the callback delivers the full transcript.
+      if (projectTranscriptionProvider === "DEEPGRAM_NOVA2" && deepgramAsyncBaseUrl() && project.audioDurationMs > DEEPGRAM_ASYNC_MIN_DURATION_MS) {
+        const pending = workState.deepgramPending;
+        if (!pending || Date.now() >= pending.fallbackRetryAtMs) {
+          workState.deepgramPending = await submitDeepgramAsyncTranscription({ projectId, narrationStorageKey: narration.storageKey, narrationMimeType: narration.mimeType ?? "" });
+        }
+        return { stage: "transcribing", workState };
+      }
       // Whole-file single-shot: Deepgram Nova-2 / local Faster-Whisper transcribe the entire audio in ONE request (no 30s chunking).
       const singleShot = await transcribeWholeNarrationSingleShot(narration, projectTranscriptionProvider, 600_000);
       const transcription = { text: singleShot.text, language: singleShot.language, segments: singleShot.segments };
@@ -1027,7 +1071,7 @@ export async function processProjectWithGlobalReadablePacing(userId: number, pro
     const analyzedCache = await db.select().from(mediaAssets).where(and(eq(mediaAssets.userId, userId), eq(mediaAssets.assetType, "image"), eq(mediaAssets.analysisState, "analyzed")));
     const visionProviderLabel = resolvedVisionProvider === "GEMINI_FLASH" ? "gemini" : "groq";
     const visionModelLabel = resolvedVisionProvider === "GEMINI_FLASH" ? GEMINI_MODEL : GROQ_VISION_MODEL;
-    const visionImagePrompt = "Analyze this image for a narration-driven video. Return JSON with sceneDescription, subjects, setting, mood, and relevance. Describe visible actions, characters, emotions, objects, text, and environment in detail.";
+    const visionImagePrompt = buildSingleImageAnalysisPrompt();
 
     if (resolvedVisionProvider === "GEMINI_FLASH") {
       // Analyze up to 12 inline images in a single Gemini call per slice.
@@ -1047,9 +1091,10 @@ export async function processProjectWithGlobalReadablePacing(userId: number, pro
       for (let position = 0; position < toAnalyze.length; position += 1) {
         const { image } = toAnalyze[position];
         const { analysis: rawAnalysis, key } = results[position];
-        const sceneDescription = typeof rawAnalysis.sceneDescription === "string" ? rawAnalysis.sceneDescription.trim() : "";
+        const normalized = normalizeImageAnalysisFields(rawAnalysis);
+        const sceneDescription = typeof normalized.sceneDescription === "string" ? normalized.sceneDescription.trim() : "";
         if (!sceneDescription) throw new Error(`Gemini returned no usable scene description for ${image.originalFilename}.`);
-        const nextAnalysis = { ...rawAnalysis, sceneDescription, provider: visionProviderLabel, model: visionModelLabel, providerKeyLabel: key.label, providerKeyMasked: key.maskedKey };
+        const nextAnalysis = { ...normalized, sceneDescription, provider: visionProviderLabel, model: visionModelLabel, providerKeyLabel: key.label, providerKeyMasked: key.maskedKey };
         await db.update(mediaAssets).set({ analysisState: "analyzed", analysisJson: nextAnalysis, embeddingSourceText: formatRichVisualScene(nextAnalysis) }).where(eq(mediaAssets.id, image.id));
       }
       return { stage: "analyzing_images", workState };
@@ -1064,9 +1109,10 @@ export async function processProjectWithGlobalReadablePacing(userId: number, pro
       const imageUrl = await boundedVisionImageUrl(pendingImage.storageKey);
       const run = await executeWithGroqRotation(userId, async (client, key) => ({ value: await client.analyzeImage({ imageUrl, prompt: visionImagePrompt, timeoutMs: 60_000 }), key }), { maxAttempts: 1 });
       const record = typeof run.value === "object" && run.value ? run.value as Record<string, unknown> : {};
-      const sceneDescription = typeof record.sceneDescription === "string" ? record.sceneDescription.trim() : "";
+      const normalized = normalizeImageAnalysisFields(record);
+      const sceneDescription = typeof normalized.sceneDescription === "string" ? normalized.sceneDescription.trim() : "";
       if (!sceneDescription) throw new Error(`Groq returned no usable scene description for ${pendingImage.originalFilename}.`);
-      const nextAnalysis = { ...record, sceneDescription, provider: visionProviderLabel, model: visionModelLabel, providerKeyLabel: run.key.label, providerKeyMasked: run.key.maskedKey };
+      const nextAnalysis = { ...normalized, sceneDescription, provider: visionProviderLabel, model: visionModelLabel, providerKeyLabel: run.key.label, providerKeyMasked: run.key.maskedKey };
       await db.update(mediaAssets).set({ analysisState: "analyzed", analysisJson: nextAnalysis, embeddingSourceText: formatRichVisualScene(nextAnalysis) }).where(eq(mediaAssets.id, pendingImage.id));
     }
     return { stage: "analyzing_images", workState };
@@ -1078,115 +1124,106 @@ export async function processProjectWithGlobalReadablePacing(userId: number, pro
   const narrationJson = refreshedNarration?.analysisJson as { segments?: Array<{ start: number; end: number; text: string; words?: Array<{ word: string; start: number; end: number }> }> } | null;
   const transcriptSegments = readPacingTranscriptSegments(narrationJson);
   if (transcriptSegments.length === 0) throw new Error("Persisted narration transcript is unavailable for timeline construction.");
-  const visualCatalog = refreshedImages.map(image => ({ sequence: image.sequenceNumber, scene: formatRichVisualScene(image.analysisJson as Record<string, unknown> | null) }));
-  if (project.timelineSyncMode === "SEMANTIC_WEIGHTED") {
-    // Translate the fine word-boundary lines to English so image scenes and
-    // narration match in the same language; matching by meaning alone (never
-    // image order) keeps the result identical even if files are renamed.
-    const semanticLines = splitTranscriptIntoSentenceLines(transcriptSegments);
-    const englishLines = await translateSemanticLinesToEnglish(userId, resolvedVisionProvider, semanticLines);
-    const isGeminiSemantic = resolvedVisionProvider === "GEMINI_FLASH";
-    const semanticBatches = buildBoundedPacingBatches(visualCatalog, isGeminiSemantic ? MAX_GEMINI_SEMANTIC_OUTPUT_IMAGES : MAX_SEMANTIC_IMAGES_PER_REQUEST);
-    const nextSemanticBatch = workState.nextSemanticBatch ?? 0;
-    if (nextSemanticBatch < semanticBatches.length) {
-      await db.update(projects).set({ processingStage: "building_timeline", processingStageStartedAt: new Date() }).where(eq(projects.id, projectId));
-      const batch = semanticBatches[nextSemanticBatch];
-      const priorAssignments = workState.semanticAssignments ?? [];
-      const semanticPrompt = semanticSyncPrompt(batch, englishLines, project.audioDurationMs!, priorAssignments, isGeminiSemantic);
-      const semanticRun = resolvedVisionProvider === "GEMINI_FLASH"
-        ? await executeWithGeminiRotation(userId, async (client, key) => ({ value: await client.generateJson(semanticPrompt, [], GEMINI_MAX_OUTPUT_TOKENS), key }))
-        : await executeWithGroqRotation(userId, async (client, key) => ({ value: await client.completeSemanticSyncPlan({ prompt: semanticPrompt, timeoutMs: 20_000 }), key }), { maxAttempts: 1 });
-      const batchAssignments = parseSemanticAssignments(semanticRun.value, batch, englishLines, priorAssignments);
-      assertSemanticBatchAssignments(batchAssignments, batch, englishLines);
-      return { stage: "building_timeline", workState: { ...workState, semanticAssignments: [...priorAssignments, ...batchAssignments], nextSemanticBatch: nextSemanticBatch + 1, semanticProviderKeyLabel: semanticRun.key.label, semanticProviderKeyMasked: semanticRun.key.maskedKey } };
-    }
-    const assignments = workState.semanticAssignments ?? [];
-    const rebuilt = buildSemanticRebuiltSegments(project.audioDurationMs!, semanticLines, refreshedImages.map(image => ({ id: image.id, sequence: image.sequenceNumber, scene: formatRichVisualScene(image.analysisJson as Record<string, unknown> | null) })), assignments, project.readableHoldMode ?? "MIN_2_SECONDS");
-    const validation = validateTimeline(project.audioDurationMs, rebuilt);
-    if (!validation.valid) throw new Error(`Generated semantic timeline failed validation: ${validation.issues.join(" ")}`);
-    await db.transaction(async transaction => {
-      await transaction.delete(timelineSegments).where(eq(timelineSegments.projectId, projectId));
-      await transaction.insert(timelineSegments).values(rebuilt.map(segment => ({ ...segment, projectId, confidence: String(segment.confidence), candidateImagesJson: { provider: "groq", model: GROQ_VISION_MODEL, semanticProviderKeyLabel: workState.semanticProviderKeyLabel ?? null, semanticProviderKeyMasked: workState.semanticProviderKeyMasked ?? null, allImagesRequired: true, holdMode: project.readableHoldMode ?? "MIN_2_SECONDS", pacingMethod: "semantic-transcript-boundary-weighted" } })));
-      await transaction.insert(timelineApprovals).values({ projectId, userId, status: "revoked", approvedAt: null }).onDuplicateKeyUpdate({ set: { userId, status: "revoked", approvedAt: null } });
-      await transaction.update(projects).set({ status: "timeline_ready", workerState: "ready", processingStage: "idle", processingStartedAt: null, processingStageStartedAt: null }).where(eq(projects.id, projectId));
-    });
+  // Manual sync: narration + every image are analyzed, then the pipeline stops.
+  // The user exports the sync calls, matches them in their own model, and uploads
+  // the result; no provider sync call is made here.
+  if (project.manualSync) {
+    await db.update(projects).set({ status: "manual_sync_ready", workerState: "ready", processingStage: "idle", processingStartedAt: null, processingStageStartedAt: null }).where(eq(projects.id, projectId));
     return { stage: "completed", workState };
   }
-  Object.assign(workState, prepareOrderedPacingWorkState(workState));
+  // Full-story sync: every request carries the FULL narration and the FULL image
+  // catalog. The catalog is split into AVAILABLE_UNUSED_IMAGES (top) and
+  // ALREADY_USED_IMAGES (bottom); the || divider marks already-synced narration the
+  // model may completely ignore. Node cuts each placed image out of the available
+  // pool and moves it to the used pool, advancing the cursor. Ordered places images
+  // in filename sequence; weighted lets the model pick any best image by meaning.
+  const mode: StorySyncMode = project.timelineSyncMode === "SEMANTIC_WEIGHTED" ? "SEMANTIC_WEIGHTED" : "ORDERED_PACING";
   const lines = splitTranscriptIntoSentenceLines(transcriptSegments);
-  const orderedCatalog = refreshedImages.map((image, index) => ({ sequence: image.sequenceNumber ?? index + 1, originalFilename: image.originalFilename, scene: formatPacingVisualScene(image.analysisJson as Record<string, unknown> | null) }));
-  const pacingItems = buildPointAnchoredPacingItems(orderedCatalog);
-  const pacingCatalog: PacingBatchItem[] = pacingItems ?? orderedCatalog.map(({ sequence, scene }) => ({ sequence, scene, point: null }));
-  const missingPoints = pacingItems ? collectMissingPointNumbers(pacingItems) : [];
-  const batches = buildBoundedPacingBatches(pacingCatalog);
-  const nextPacingBatch = workState.nextPacingBatch ?? 0;
-  if (nextPacingBatch < batches.length) {
+  const englishLines = mode === "SEMANTIC_WEIGHTED" ? (workState.storyEnglishLines ?? await translateSemanticLinesToEnglish(userId, resolvedVisionProvider, lines)) : undefined;
+  if (englishLines) workState.storyEnglishLines = englishLines;
+  if (englishLines && !(workState.storyPlacements ?? []).length) await onCheckpoint?.(workState);
+  const storyImages: StoryImage[] = refreshedImages.map((image, index) => {
+    const analysis = (image.analysisJson ?? {}) as Record<string, unknown>;
+    const keywords = [analysis.keywords, analysis.subject ?? analysis.subjects].flatMap(value => Array.isArray(value) ? value.map(String) : typeof value === "string" ? [value] : []);
+    return { sequence: image.sequenceNumber ?? index + 1, scene: formatRichVisualScene(analysis), keywords };
+  });
+  const priorPlacements = workState.storyPlacements ?? [];
+  const placedSequences = new Set(priorPlacements.map(placement => placement.sequence));
+  const availableImages = storyImages.filter(image => !placedSequences.has(image.sequence));
+  let finalPlacements = priorPlacements;
+  if (availableImages.length > 0) {
     await db.update(projects).set({ processingStage: "building_timeline", processingStageStartedAt: new Date() }).where(eq(projects.id, projectId));
-    const batch = batches[nextPacingBatch];
-    const priorAnchors = workState.pacingAnchors ?? [];
-    const cursorLine = priorAnchors.length ? priorAnchors[priorAnchors.length - 1] : 0;
-    const prompt = buildDirectAnchorPacingPrompt({ batchIndex: nextPacingBatch, batchCount: batches.length, batch, lines, cursorLine, audioDurationMs: project.audioDurationMs, imageCount: visualCatalog.length, holdMode: project.readableHoldMode ?? "MIN_2_SECONDS", corrective: (workState.pacingQualityRetries ?? 0) > 0, missingPoints, previousImage: batches[nextPacingBatch - 1]?.at(-1) });
-    let pacingRun: { value: unknown; key: { label: string; maskedKey: string } } | null = null;
-    let parsed = null as ReturnType<typeof parseAndSanitizeAnchors>;
+    const chunkSequences = availableImages.length > ORDERED_SINGLE_CALL_MAX_IMAGES ? availableImages.slice(0, STORY_SYNC_CHUNK_IMAGES).map(image => image.sequence) : null;
+    const candidateSequences = chunkSequences ?? availableImages.map(image => image.sequence);
+    const cursorLine = mode === "SEMANTIC_WEIGHTED" ? 0 : Math.max(0, Math.min(workState.storyCursor ?? 0, lines.length));
+    const prompt = buildFullStorySyncPrompt({ mode, allImages: storyImages, placements: priorPlacements, lines, englishLines, cursorLine, chunkSequences });
+    let storyRun: { value: unknown; key: { label: string; maskedKey: string } } | null = null;
+    let parsed: StoryPlacement[] | null = null;
     try {
-      const pacingPromise: Promise<{ value: unknown; key: { label: string; maskedKey: string } }> = resolvedVisionProvider === "GEMINI_FLASH"
-        ? executeWithGeminiRotation(userId, async (client, key) => ({ value: await client.generateJson(prompt, [], GEMINI_MAX_OUTPUT_TOKENS), key }))
-        : executeWithGroqRotation(userId, async (client, key) => ({ value: await client.completePacingPlan({ prompt, timeoutMs: 20_000 }), key }), { maxAttempts: 1 });
-      pacingRun = await pacingPromise;
-      const normalized = normalizePacingPlanItems(pacingRun.value, lines.length, cursorLine, project.audioDurationMs!, batch.map(item => item.sequence));
-      parsed = normalized
-        ? { anchors: normalized, hints: [], lazy: false }
-        : parseAndSanitizeAnchors(pacingRun.value, batch.length, lines.length, cursorLine, batch.map(item => item.sequence));
-    } catch (error) {
-      // Unusable model output is rescued below; transient API failures propagate.
-      if (error instanceof GeminiRequestError || error instanceof GeminiPoolExhaustedError) {
-        if (error instanceof GeminiRequestError && error.metadata?.category === "client_request") { /* rescue */ }
-        else throw error;
+      storyRun = resolvedVisionProvider === "GEMINI_FLASH"
+        // A large single-call sync (e.g. ~60-min / 850 images ≈ 40k output tokens)
+        // needs far longer than the default 45s/75s budget; raise it for the sync
+        // call only (image-analysis/translation keep the default). Experimental —
+        // the proven 400-image/45s setup is preserved in sync-lock/.
+        ? await executeWithGeminiRotation(userId, async (client, key) => ({ value: await client.generateJson(prompt, [], GEMINI_MAX_OUTPUT_TOKENS), key }), { retryPolicy: { requestTimeoutMs: 1_500_000, totalBudgetMs: 1_800_000 } })
+        : await executeWithGroqRotation(userId, async (client, key) => ({ value: await client.completeSemanticSyncPlan({ prompt, timeoutMs: 30_000 }), key }), { maxAttempts: 1 });
+      parsed = parseStoryPlacements(storyRun.value, candidateSequences, lines, mode);
+      if (mode === "ORDERED_PACING") {
+        const floor = Math.min(cursorLine, lines.length - 1);
+        parsed = parsed.map(placement => { const startLine = Math.max(placement.startLine, floor); const endLine = Math.min(Math.max(placement.endLine, startLine), lines.length - 1); return { ...placement, startLine, endLine }; });
       }
-      if (!(error instanceof GroqRequestError) || error.metadata?.category !== "client_request") throw error;
+    } catch (error) {
+      // Bad model output is retried then rescued below; transient API failures propagate.
+      if (error instanceof StorySyncOutputError) { /* retry/rescue */ }
+      else if (error instanceof GeminiRequestError && error.metadata?.category === "client_request") { /* retry/rescue */ }
+      else if (error instanceof GroqRequestError && error.metadata?.category === "client_request") { /* retry/rescue */ }
+      else throw error;
     }
-    if (!parsed || parsed.lazy) {
-      const pacingQualityRetries = (workState.pacingQualityRetries ?? 0) + 1;
-      if (pacingQualityRetries > MAX_ACTIVE_PACING_QUALITY_RETRIES) return { stage: "building_timeline", workState: { ...workState, pacingQualityRetries: 0, nextPacingBatch: batches.length } };
-      return { stage: "building_timeline", workState: { ...workState, pacingQualityRetries } };
+    if (parsed && parsed.length) {
+      const nextCursor = mode === "SEMANTIC_WEIGHTED" ? 0 : Math.min(lines.length, Math.max(cursorLine, ...parsed.map(placement => placement.endLine + 1)));
+      return { stage: "building_timeline", workState: { ...workState, storyQualityRetries: 0, storyPlacements: [...priorPlacements, ...parsed], storyCursor: nextCursor, storyProviderKeyLabel: storyRun!.key.label, storyProviderKeyMasked: storyRun!.key.maskedKey } };
     }
-    return { stage: "building_timeline", workState: { ...workState, pacingQualityRetries: 0, pacingAnchors: [...priorAnchors, ...parsed.anchors], pacingAnchorHints: [...(workState.pacingAnchorHints ?? []), ...parsed.hints], nextPacingBatch: nextPacingBatch + 1, pacingProviderKeyLabel: pacingRun!.key.label, pacingProviderKeyMasked: pacingRun!.key.maskedKey } };
+    const storyQualityRetries = (workState.storyQualityRetries ?? 0) + 1;
+    if (storyQualityRetries <= MAX_ACTIVE_PACING_QUALITY_RETRIES) return { stage: "building_timeline", workState: { ...workState, storyQualityRetries } };
+    finalPlacements = [...priorPlacements, ...rescueRemainingStoryPlacements({ mode, images: storyImages, placements: priorPlacements, lines, englishLines, cursorLine })];
   }
-
-  const savedAnchors = workState.pacingAnchors ?? [];
-  const savedHints = workState.pacingAnchorHints ?? [];
-  const legacyWeights = workState.pacingWeights ?? [];
-  let minimumDurationMs = project.readableHoldMode === "MIN_2_SECONDS" ? MIN_READABLE_IMAGE_DURATION_MS : 0;
-  let pacingMethod = pacingItems ? "point-anchored" : "direct-sentence-anchored";
-  let rebuilt: Array<{ imageAssetId: number; startMs: number; endMs: number; narrationText: string; confidence: number; selectionReason: string; decisionType: "KEEP" }>;
-  if (savedAnchors.length === refreshedImages.length) {
-    const finalAnchors = sanitizeFinalAnchorSequence(project.audioDurationMs, lines, savedAnchors, { pointAware: Boolean(pacingItems) });
-    const anchorDurations = computeAnchorBoundaries(project.audioDurationMs, lines, finalAnchors, savedHints);
-    let cursor = 0;
-    rebuilt = refreshedImages.map((image, index) => { const startMs = cursor; const endMs = startMs + anchorDurations[index]; cursor = endMs; const pointLabel = pacingItems ? `, filename label ${pacingItems[index]?.point ?? "?"}` : ""; return { imageAssetId: image.id, startMs, endMs, narrationText: transcriptForRange(transcriptSegments, startMs, endMs), confidence: 0, selectionReason: `Groq locked image ${image.sequenceNumber}${pointLabel} to transcript line ${finalAnchors[index]} with Direct Sentence Anchor: its boundary uses the matched narration timestamp rather than accumulated duration estimates. Review the content match before approval.`, decisionType: "KEEP" as const }; });
-  } else if (legacyWeights.length === refreshedImages.length) {
-    const alignedWeights = alignOrderedWeightsToSpeechBoundaries(project.audioDurationMs, transcriptSegments, visualCatalog, batches, legacyWeights, project.readableHoldMode ?? "MIN_2_SECONDS");
-    const pacing = buildGlobalReadableImageDurations(project.audioDurationMs, alignedWeights, project.readableHoldMode ?? "MIN_2_SECONDS");
-    minimumDurationMs = pacing.minimumDurationMs;
-    pacingMethod = "bounded-global-full-narration-sequence";
-    let cursor = 0;
-    rebuilt = refreshedImages.map((image, index) => { const startMs = cursor; const endMs = startMs + pacing.durations[index]; cursor = endMs; return { imageAssetId: image.id, startMs, endMs, narrationText: transcriptForRange(transcriptSegments, startMs, endMs), confidence: 0, selectionReason: `Groq retained user-supplied image ${image.sequenceNumber} in chronological script order and assigned a variable full-narration pacing weight of ${legacyWeights[index]}. The ${project.readableHoldMode === "NO_MINIMUM" ? "no-minimum-hold mode applied no artificial duration floor" : `global readable-hold rule set a minimum of ${pacing.minimumDurationMs} ms`}.`, decisionType: "KEEP" as const }; });
-  } else {
-    const fallbackAnchors = fallbackProportionalAnchors(project.audioDurationMs, lines, refreshedImages.length, savedAnchors);
-    const fallbackDurations = computeAnchorBoundaries(project.audioDurationMs, lines, fallbackAnchors, savedHints);
-    pacingMethod = "sentence-boundary-fallback";
-    let cursor = 0;
-    rebuilt = refreshedImages.map((image, index) => { const startMs = cursor; const endMs = startMs + fallbackDurations[index]; cursor = endMs; return { imageAssetId: image.id, startMs, endMs, narrationText: transcriptForRange(transcriptSegments, startMs, endMs), confidence: 0, selectionReason: index < savedAnchors.length ? `VisualSync preserved the accepted content anchor for image ${image.sequenceNumber}; only later unfinished images needed fallback pacing.` : `VisualSync anchored image ${image.sequenceNumber} to the nearest spoken sentence boundary because the saved AI anchor plan was incomplete.`, decisionType: "KEEP" as const }; });
-  }
+  const timed = resolveNaturalContinuousTimeline({ mode, images: storyImages, placements: finalPlacements, lines, englishLines, audioDurationMs: project.audioDurationMs!, wordSegments: transcriptSegments });
+  const imageBySequence = new Map(refreshedImages.map((image, index) => [image.sequenceNumber ?? index + 1, image]));
+  const minimumDurationMs = 0;
+  const pacingMethod = mode === "ORDERED_PACING" ? "full-story-ordered" : "full-story-weighted";
+  const rebuilt = timed.map(clip => {
+    const image = imageBySequence.get(clip.sequence)!;
+    return { imageAssetId: image.id, startMs: clip.startMs, endMs: clip.endMs, narrationText: narrationTextForRange(lines, clip.startMs, clip.endMs), confidence: 0, selectionReason: `VisualSync synced image ${clip.sequence} to narration line ${clip.startLine}: "${clip.matchedAudioPhrase}". ${clip.sceneTransitionReason}`, decisionType: "KEEP" as const };
+  });
   const validation = validateTimeline(project.audioDurationMs, rebuilt);
   if (!validation.valid) throw new Error(`Generated timeline failed validation: ${validation.issues.join(" ")}`);
   await db.update(projects).set({ processingStage: "finalizing", processingStageStartedAt: new Date() }).where(eq(projects.id, projectId));
   await db.transaction(async transaction => {
     await transaction.delete(timelineSegments).where(eq(timelineSegments.projectId, projectId));
-    await transaction.insert(timelineSegments).values(rebuilt.map(segment => ({ ...segment, projectId, confidence: String(segment.confidence), candidateImagesJson: { provider: "groq", model: GROQ_VISION_MODEL, pacingProviderKeyLabel: workState.pacingProviderKeyLabel ?? null, pacingProviderKeyMasked: workState.pacingProviderKeyMasked ?? null, allImagesRequired: true, minReadableDurationMs: minimumDurationMs, holdMode: project.readableHoldMode ?? "MIN_2_SECONDS", pacingMethod } })));
+    await transaction.insert(timelineSegments).values(rebuilt.map(segment => ({ ...segment, projectId, confidence: String(segment.confidence), candidateImagesJson: { provider: resolvedVisionProvider === "GEMINI_FLASH" ? "gemini" : "groq", model: resolvedVisionProvider === "GEMINI_FLASH" ? GEMINI_MODEL : GROQ_VISION_MODEL, pacingProviderKeyLabel: workState.storyProviderKeyLabel ?? null, pacingProviderKeyMasked: workState.storyProviderKeyMasked ?? null, allImagesRequired: true, minReadableDurationMs: minimumDurationMs, holdMode: project.readableHoldMode ?? "MIN_2_SECONDS", pacingMethod, syncMode: mode } })));
     await transaction.insert(timelineApprovals).values({ projectId, userId, status: "revoked", approvedAt: null }).onDuplicateKeyUpdate({ set: { userId, status: "revoked", approvedAt: null } });
     await transaction.update(projects).set({ status: "timeline_ready", workerState: "ready", processingStage: "idle", processingStartedAt: null, processingStageStartedAt: null }).where(eq(projects.id, projectId));
   });
   return { stage: "completed", workState };
+}
+
+/** Called by the Deepgram callback route: verifies the per-job token, persists the full transcript as the analyzed narration, and re-queues the job so the pipeline resumes at image analysis. */
+export async function completeDeepgramAsyncJob(projectId: number, token: string, payload: unknown): Promise<"ok" | "forbidden" | "not_found" | "empty"> {
+  const db = await getDb();
+  if (!db) throw new Error("Database storage is not available.");
+  const [job] = await db.select().from(timelineGenerationJobs).where(eq(timelineGenerationJobs.projectId, projectId)).limit(1);
+  if (!job) return "not_found";
+  const pending = normalizeDeepgramPending((job.workState as Record<string, unknown> | null)?.deepgramPending);
+  if (!pending || typeof token !== "string" || token.length !== pending.token.length || !crypto.timingSafeEqual(Buffer.from(token), Buffer.from(pending.token))) return "forbidden";
+  const transcript = normalizeDeepgramResponse((payload ?? {}) as DeepgramResponse);
+  if (!transcript.segments.some(segment => segment.text.trim())) return "empty";
+  const [narration] = await db.select().from(mediaAssets).where(and(eq(mediaAssets.projectId, projectId), eq(mediaAssets.assetType, "narration"))).limit(1);
+  if (!narration) return "not_found";
+  const narrationState: NarrationTranscriptionState = { version: 2, chunkOverlapMs: 0, sourcePrepared: true, sourcePreparationVersion: NARRATION_SOURCE_PREPARATION_VERSION, chunks: [] };
+  await db.update(mediaAssets).set({ analysisState: "analyzed", analysisJson: { provider: "deepgram_nova2", model: "nova-2", transcriptionState: narrationState, text: transcript.text, language: transcript.language ?? "hi", segments: transcript.segments } }).where(eq(mediaAssets.id, narration.id));
+  const workState = { ...((job.workState as Record<string, unknown> | null) ?? {}), deepgramPending: undefined };
+  await db.update(timelineGenerationJobs).set({ status: "queued", currentStage: "analyzing_images", workState, retryAt: null, lastError: null, leaseToken: null, leaseExpiresAt: null }).where(eq(timelineGenerationJobs.id, job.id));
+  await db.update(projects).set({ processingStage: "analyzing_images", processingStageStartedAt: new Date() }).where(eq(projects.id, projectId));
+  return "ok";
 }
 

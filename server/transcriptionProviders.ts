@@ -86,7 +86,9 @@ export class DeepgramTranscriptionAdapter implements TranscriptionProviderAdapte
       throw new TranscriptionProviderError("Deepgram could not be reached for this request.", this.id, true);
     }
     if (!response.ok) {
-      const retryable = response.status === 429 || response.status >= 500;
+      // 408 is a transient server-side request timeout, not a key or payload
+      // problem; retrying the same chunk almost always succeeds.
+      const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
       throw new TranscriptionProviderError(response.status === 401 || response.status === 403 ? "Deepgram rejected this API key." : `Deepgram transcription failed (${response.status}).`, this.id, retryable, response.status);
     }
     return normalizeDeepgramResponse(await response.json() as DeepgramResponse);

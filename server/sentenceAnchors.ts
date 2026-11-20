@@ -4,6 +4,137 @@ import { MAX_ALLOWED_INTERNAL_WORD_GAP_MS } from "./narrationTranscription";
 export type NarrationLine = { start: number; end: number; text: string };
 export type NarrationSegmentInput = { start: number; end: number; text: string; words?: Array<{ word: string; start: number; end: number }> };
 
+/** Clip narration text from the word-exact lines overlapping its ms span, not the
+ * raw Deepgram segments (a clip covering part of a long segment must not inherit
+ * the whole segment's text). Gap-placeholder lines ("…") carry no spoken words. */
+export function narrationTextForRange(lines: NarrationLine[], startMs: number, endMs: number): string {
+  const text = lines
+    .filter(line => line.text !== "…" && line.end * 1000 > startMs && line.start * 1000 < endMs)
+    .map(line => line.text.trim())
+    .filter(Boolean)
+    .join(" ");
+  return text || "Narration visual sequence";
+}
+
+function normalizeForMatch(text: string): string {
+  return text.normalize("NFKC").toLowerCase().replace(new RegExp("[^\\p{L}\\p{M}\\p{N}]+", "gu"), " ").trim();
+}
+
+/** Snap a start line to the narration line that actually contains the model's own
+ * matched_audio_phrase, picking the match nearest the stated line. Short/ambiguous
+ * phrases (a single word or a couple of characters) are left untouched so a stray
+ * "न" cannot lock onto a random line. */
+function snapStartLineToPhrase(phrase: string, statedLine: number, lines: NarrationLine[]): number {
+  const target = normalizeForMatch(phrase);
+  if (target.length < 4 || target.split(" ").length < 2) return statedLine;
+  let best = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!normalizeForMatch(lines[index].text).includes(target)) continue;
+    const distance = Math.abs(index - statedLine);
+    if (distance < bestDistance) { bestDistance = distance; best = index; }
+  }
+  return best >= 0 ? best : statedLine;
+}
+
+/** Indices of a longest strictly-increasing subsequence (patience sorting, O(n log n)). */
+function longestIncreasingSubsequence(values: number[]): number[] {
+  const tails: number[] = [];
+  const previous: number[] = new Array(values.length).fill(-1);
+  for (let index = 0; index < values.length; index += 1) {
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const mid = (low + high) >> 1;
+      if (values[tails[mid]] < values[index]) low = mid + 1;
+      else high = mid;
+    }
+    previous[index] = low > 0 ? tails[low - 1] : -1;
+    if (low === tails.length) tails.push(index);
+    else tails[low] = index;
+  }
+  const result: number[] = [];
+  for (let cursor = tails.length ? tails[tails.length - 1] : -1; cursor >= 0; cursor = previous[cursor]) result.push(cursor);
+  return result.reverse();
+}
+
+/** Repair ordered start lines WITHOUT bulldozing the valid majority. A light model
+ * occasionally parks a couple of metaphor images on a far line (a "spike") while the
+ * images around them are matched correctly. A forward strictly-increasing clamp would
+ * shove every correct image after the spike forward, destroying the tail. Instead:
+ *   1. snap each line to its matched_audio_phrase (the model's own content anchor),
+ *   2. keep the longest increasing subsequence as the fixed backbone,
+ *   3. interpolate the few outlier spikes between their backbone neighbours.
+ * The result is non-decreasing (spikes may share a neighbour's line; the timeline
+ * resolver already splits shared lines proportionally). The resolver is untouched. */
+export function repairOrderedStartLines<T extends { startLine: number; matchedAudioPhrase?: string }>(placements: T[], lines: NarrationLine[]): T[] {
+  const count = placements.length;
+  const lineCount = lines.length;
+  if (count === 0 || lineCount === 0) return placements;
+  const out = placements.map(placement => ({ ...placement, startLine: Math.max(0, Math.min(snapStartLineToPhrase(placement.matchedAudioPhrase ?? "", placement.startLine, lines), lineCount - 1)) }));
+  const backbone = longestIncreasingSubsequence(out.map(placement => placement.startLine));
+  const isBackbone = new Set(backbone);
+  for (let index = 0; index < count; index += 1) {
+    if (isBackbone.has(index)) continue;
+    let prevIdx = -1;
+    for (let j = index - 1; j >= 0; j -= 1) if (isBackbone.has(j)) { prevIdx = j; break; }
+    let nextIdx = -1;
+    for (let j = index + 1; j < count; j += 1) if (isBackbone.has(j)) { nextIdx = j; break; }
+    const prevLine = prevIdx >= 0 ? out[prevIdx].startLine : 0;
+    const nextLine = nextIdx >= 0 ? out[nextIdx].startLine : lineCount - 1;
+    let interpolated: number;
+    if (prevIdx >= 0 && nextIdx >= 0) interpolated = Math.round(prevLine + (nextLine - prevLine) * (index - prevIdx) / (nextIdx - prevIdx));
+    else if (nextIdx >= 0) interpolated = Math.round(nextLine * index / nextIdx);
+    else if (prevIdx >= 0) interpolated = Math.round(prevLine + (lineCount - 1 - prevLine) * (index - prevIdx) / (count - prevIdx));
+    else interpolated = Math.round((lineCount - 1) * index / Math.max(1, count - 1));
+    out[index].startLine = Math.max(prevLine, Math.min(interpolated, nextLine));
+  }
+  return out;
+}
+
+/** Weighted repair step 1 only: snap each start line to its matched_audio_phrase
+ * and clamp into range. Unlike the ordered repair this does NOT enforce a
+ * monotonic backbone — weighted matches by meaning in any order, so LIS /
+ * interpolation would wrongly force sequence order onto content matches. */
+export function snapPlacementLinesToPhrase<T extends { startLine: number; matchedAudioPhrase?: string }>(placements: T[], lines: NarrationLine[]): T[] {
+  const lineCount = lines.length;
+  if (!placements.length || !lineCount) return placements;
+  return placements.map(placement => ({ ...placement, startLine: Math.max(0, Math.min(snapStartLineToPhrase(placement.matchedAudioPhrase ?? "", placement.startLine, lines), lineCount - 1)) }));
+}
+
+/** Weighted de-crowding safety net. When a line carries >=2 images and the
+ * per-image hold would be unreadably short (<minHoldMs), move the last extra
+ * image onto an EMPTY adjacent narration line (line+1 first, then line-1),
+ * skipping "…" silence placeholders. Spreads only unreadable clusters; it is
+ * not a global minimum-hold cap and never touches a line that already reads
+ * comfortably. Ordered pacing never calls this. */
+export function decrowdWeightedStartLines<T extends { startLine: number }>(placements: T[], lines: NarrationLine[], minHoldMs = 1000): T[] {
+  const lineCount = lines.length;
+  if (placements.length < 2 || !lineCount) return placements;
+  const out = placements.map(placement => ({ ...placement }));
+  const durationMs = (index: number) => Math.max(0, Math.round((lines[index].end - lines[index].start) * 1000));
+  const usable = (index: number) => index >= 0 && index < lineCount && lines[index].text !== "…";
+  const counts = new Map<number, number>();
+  for (const placement of out) counts.set(placement.startLine, (counts.get(placement.startLine) ?? 0) + 1);
+  let guard = out.length * lineCount + 10;
+  let changed = true;
+  while (changed && guard-- > 0) {
+    changed = false;
+    for (let line = 0; line < lineCount; line++) {
+      const count = counts.get(line) ?? 0;
+      if (count < 2 || durationMs(line) / count >= minHoldMs) continue;
+      const target = [line + 1, line - 1].find(candidate => usable(candidate) && (counts.get(candidate) ?? 0) === 0);
+      if (target === undefined) continue;
+      for (let j = out.length - 1; j >= 0; j--) if (out[j].startLine === line) { out[j].startLine = target; break; }
+      counts.set(line, count - 1);
+      counts.set(target, 1);
+      changed = true;
+      break;
+    }
+  }
+  return out;
+}
+
 /** Filename numbers preserve image order; they are not transcript sentence indices. */
 export type PacingBatchItem = { sequence: number | null; point: number | null; scene: string };
 

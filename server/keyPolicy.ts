@@ -15,3 +15,6 @@ export function isDuplicateProviderKey(existingFingerprints: string[], candidate
 export const canActivateGeminiKey = canActivateProviderKey;
 export const canRemoveGeminiKey = canRemoveProviderKey;
 export const isDuplicateGeminiKey = isDuplicateProviderKey;
+
+export const canActivateMicrosoftKey = canActivateProviderKey;
+export const canRemoveMicrosoftKey = canRemoveProviderKey;

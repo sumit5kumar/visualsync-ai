@@ -1,6 +1,6 @@
-import { and, eq, inArray, isNull, lte, or } from "drizzle-orm";
-import { groqApiKeys, timelineGenerationJobs, projects } from "../drizzle/schema";
-import { getDb } from "./db";
+import { and, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
+import { groqApiKeys, timelineGenerationJobs, projects, users } from "../drizzle/schema";
+import { clampQueueDelayMinutes, getDb } from "./db";
 import { decryptSecret } from "./crypto";
 import { GroqClient, GroqRequestError, type GroqRequestMetadata } from "./groqClient";
 import { GroqPoolExhaustedError } from "./groqPool";
@@ -9,7 +9,7 @@ import { GeminiPoolExhaustedError } from "./geminiPool";
 import { processProjectTimelineSlice, type TimelineGenerationSliceResult } from "./projectProcessor";
 import { isProjectVerifiedForAutomaticRotation } from "./groqRotation";
 import { CURRENT_PROVIDER_PHASE, providerSelectionBlocker } from "./providerSelection";
-import { localWhisperConfig } from "./transcriptionProviders";
+import { localWhisperConfig, TranscriptionProviderError } from "./transcriptionProviders";
 
 // The handler remains idempotent and retains the two-minute provider retry
 // delay. A one-minute heartbeat is the platform minimum and gives overdue
@@ -18,6 +18,25 @@ export const TIMELINE_JOB_CRON = "0 * * * * *";
 export const DEFAULT_TIMELINE_RETRY_MS = 120_000;
 export const TIMELINE_CALLBACK_WORK_BUDGET_MS = 25_000;
 export const TIMELINE_QUEUE_RELEASE_DELAY_MS = 10 * 60_000;
+const TIMELINE_LEASE_MS = 110_000;
+
+export class TimelineLeaseLostError extends Error {
+  constructor() { super("Timeline job ownership changed; this worker stopped saving results."); }
+}
+
+export function startTimelineLeaseHeartbeat(renew: () => Promise<boolean>, intervalMs = 30_000) {
+  let lost = false;
+  let pending: Promise<void> | null = null;
+  const timer = setInterval(() => {
+    if (lost || pending) return;
+    pending = renew().then(owned => { lost = !owned; }, () => { lost = true; }).finally(() => { pending = null; });
+  }, intervalMs);
+  timer.unref?.();
+  return {
+    assertOwned() { if (lost) throw new TimelineLeaseLostError(); },
+    async stop() { clearInterval(timer); await pending; },
+  };
+}
 
 type JobStatus = "queued" | "processing" | "waiting_for_retry" | "completed" | "failed";
 type JobStage = "queued" | "transcribing" | "analyzing_images" | "building_timeline" | "finalizing" | "completed" | "failed";
@@ -39,6 +58,7 @@ function failureMetadata(error: unknown): GroqRequestMetadata | undefined {
 }
 
 export function isRetryableTimelineFailure(error: unknown) {
+  if (error instanceof TranscriptionProviderError) return error.retryable;
   const metadata = failureMetadata(error);
   if (metadata?.category === "rate_limited" || metadata?.category === "audio_quota_exhausted" || metadata?.category === "server_error" || metadata?.category === "network_failure" || metadata?.category === "timeout" || metadata?.category === "unknown") return true;
   // Groq uses 429 exclusively for rate-limit and quota semantics, even when the
@@ -86,16 +106,21 @@ export function timelineJobAvailability(job: { status: JobStatus; retryAt: Date 
   return { outcome: "claimable" as const };
 }
 
-export function resolveTimelineQueueGate(jobs: QueueGateJob[], jobId: number, nowMs = Date.now()) {
+export function resolveTimelineQueueGate(jobs: QueueGateJob[], jobId: number, nowMs = Date.now(), globalDelayMinutes = TIMELINE_QUEUE_RELEASE_DELAY_MS / 60_000) {
   const activeJobs = jobs
     .filter(job => job.status !== "completed" && job.status !== "failed")
-    .sort((left, right) => (left.startedAt ?? left.createdAt).getTime() - (right.startedAt ?? right.createdAt).getTime() || left.id - right.id);
+    // Order by first-queue time (createdAt), which never changes. startedAt is
+    // reset on every retry/re-queue, so sorting by it would push a retried project
+    // behind newer ones and could stall a ready project behind a stuck one.
+    .sort((left, right) => left.createdAt.getTime() - right.createdAt.getTime() || left.id - right.id);
   const head = activeJobs[0];
   if (!head || head.id !== jobId) return { outcome: "waiting_for_prior_project" as const, priorProjectId: head?.projectId ?? null, retryAt: new Date(nowMs + 60_000) };
   const latestCompletion = jobs
     .filter(job => job.status === "completed" && job.completedAt)
     .sort((left, right) => (right.completedAt?.getTime() ?? 0) - (left.completedAt?.getTime() ?? 0))[0];
-  const releaseAt = latestCompletion?.completedAt ? new Date(latestCompletion.completedAt.getTime() + TIMELINE_QUEUE_RELEASE_DELAY_MS) : null;
+  // One global per-user delay governs every project's release; per-project values are ignored.
+  const delayMs = clampQueueDelayMinutes(globalDelayMinutes) * 60_000;
+  const releaseAt = latestCompletion?.completedAt ? new Date(latestCompletion.completedAt.getTime() + delayMs) : null;
   if (releaseAt && releaseAt.getTime() > nowMs) return { outcome: "waiting_for_release_delay" as const, priorProjectId: latestCompletion.projectId, retryAt: releaseAt };
   return { outcome: "ready" as const, priorProjectId: null, retryAt: null };
 }
@@ -113,7 +138,7 @@ export async function queueTimelineGenerationJob(userId: number, projectId: numb
   const now = new Date();
   const [existing] = await db.select().from(timelineGenerationJobs).where(and(eq(timelineGenerationJobs.projectId, projectId), eq(timelineGenerationJobs.userId, userId))).limit(1);
   if (existing?.leaseExpiresAt && existing.leaseExpiresAt.getTime() > now.getTime()) return existing;
-  await db.insert(timelineGenerationJobs).values({ projectId, userId, status: "queued", currentStage: "queued", attemptCount: 0, transientFailureCount: 0, retryAt: null, lastError: null, workState: {} , startedAt: now, completedAt: null, leaseToken: null, leaseExpiresAt: null }).onDuplicateKeyUpdate({ set: { status: "queued", transientFailureCount: 0, retryAt: null, lastError: null, startedAt: now, completedAt: null, leaseToken: null, leaseExpiresAt: null } });
+  await db.insert(timelineGenerationJobs).values({ projectId, userId, status: "queued", currentStage: "queued", attemptCount: 0, transientFailureCount: 0, retryAt: null, lastError: null, workState: {} , startedAt: now, completedAt: null, leaseToken: null, leaseExpiresAt: null }).onDuplicateKeyUpdate({ set: { status: "queued", currentStage: "queued", transientFailureCount: 0, retryAt: null, lastError: null, startedAt: now, completedAt: null, leaseToken: null, leaseExpiresAt: null } });
   await db.update(projects).set({ status: "analyzing", workerState: "processing", processingStage: "transcribing", processingStartedAt: now, processingStageStartedAt: now }).where(eq(projects.id, projectId));
   return (await db.select().from(timelineGenerationJobs).where(eq(timelineGenerationJobs.projectId, projectId)).limit(1))[0];
 }
@@ -167,20 +192,25 @@ export async function runTimelineGenerationJob(jobId: number) {
 
   const claimStartedAtMs = Date.now();
   const userJobs = await db.select({ id: timelineGenerationJobs.id, projectId: timelineGenerationJobs.projectId, status: timelineGenerationJobs.status, startedAt: timelineGenerationJobs.startedAt, createdAt: timelineGenerationJobs.createdAt, completedAt: timelineGenerationJobs.completedAt }).from(timelineGenerationJobs).where(eq(timelineGenerationJobs.userId, job.userId));
-  const queueGate = resolveTimelineQueueGate(userJobs, job.id, claimStartedAtMs);
+  const [userSettings] = await db.select({ queueReleaseDelayMinutes: users.queueReleaseDelayMinutes }).from(users).where(eq(users.id, job.userId)).limit(1);
+  const releaseDelayMinutes = clampQueueDelayMinutes(userSettings?.queueReleaseDelayMinutes);
+  const queueGate = resolveTimelineQueueGate(userJobs, job.id, claimStartedAtMs, releaseDelayMinutes);
   if (queueGate.outcome !== "ready") {
+    const releaseCopy = releaseDelayMinutes > 0 ? `It then waits ${releaseDelayMinutes} minute${releaseDelayMinutes === 1 ? "" : "s"} before the next project starts.` : "The next project starts immediately.";
     const waitMessage = queueGate.outcome === "waiting_for_release_delay"
-      ? `Timeline Generation is queued. Project ${queueGate.priorProjectId} reached Timeline Ready; this project will start 10 minutes later.`
-      : `Timeline Generation is queued behind active project ${queueGate.priorProjectId}. It will start after that project reaches Timeline Ready, then waits 10 minutes.`;
-    await db.update(timelineGenerationJobs).set({ status: "queued", currentStage: "queued", retryAt: queueGate.retryAt, lastError: { category: "queue_wait", message: waitMessage, retryAfterMs: Math.max(0, queueGate.retryAt.getTime() - claimStartedAtMs) }, leaseToken: null, leaseExpiresAt: null }).where(eq(timelineGenerationJobs.id, job.id));
+      ? `Timeline Generation is queued. Project ${queueGate.priorProjectId} reached Timeline Ready; this project will start after the release delay. ${releaseCopy}`
+      : `Timeline Generation is queued behind active project ${queueGate.priorProjectId}. It will start after that project reaches Timeline Ready. ${releaseCopy}`;
+    await db.update(timelineGenerationJobs).set({ status: "queued", currentStage: "queued", retryAt: queueGate.retryAt, lastError: { category: "queue_wait", message: waitMessage, retryAfterMs: Math.max(0, queueGate.retryAt.getTime() - claimStartedAtMs) }, leaseToken: null, leaseExpiresAt: null }).where(and(eq(timelineGenerationJobs.id, job.id), inArray(timelineGenerationJobs.status, ["queued", "processing", "waiting_for_retry"]), or(isNull(timelineGenerationJobs.leaseExpiresAt), lte(timelineGenerationJobs.leaseExpiresAt, new Date()))));
     return { outcome: "queue_wait" as const, queueState: queueGate.outcome, retryAt: queueGate.retryAt, priorProjectId: queueGate.priorProjectId };
   }
   const leaseToken = crypto.randomUUID();
-  const leaseExpiresAt = new Date(claimStartedAtMs + 110_000);
-  await db.update(timelineGenerationJobs).set({ status: "processing", leaseToken, leaseExpiresAt, attemptCount: job.attemptCount + 1 }).where(and(
+  const claimTime = new Date();
+  const leaseExpiresAt = new Date(claimTime.getTime() + TIMELINE_LEASE_MS);
+  await db.update(timelineGenerationJobs).set({ status: "processing", leaseToken, leaseExpiresAt, attemptCount: sql`${timelineGenerationJobs.attemptCount} + 1` }).where(and(
     eq(timelineGenerationJobs.id, job.id),
-    or(isNull(timelineGenerationJobs.leaseExpiresAt), lte(timelineGenerationJobs.leaseExpiresAt, new Date(claimStartedAtMs))),
-    or(isNull(timelineGenerationJobs.retryAt), lte(timelineGenerationJobs.retryAt, new Date(claimStartedAtMs))),
+    inArray(timelineGenerationJobs.status, ["queued", "processing", "waiting_for_retry"]),
+    or(isNull(timelineGenerationJobs.leaseExpiresAt), lte(timelineGenerationJobs.leaseExpiresAt, claimTime)),
+    or(isNull(timelineGenerationJobs.retryAt), lte(timelineGenerationJobs.retryAt, claimTime)),
   ));
   const [claimedJob] = await db.select().from(timelineGenerationJobs).where(and(eq(timelineGenerationJobs.id, job.id), eq(timelineGenerationJobs.leaseToken, leaseToken))).limit(1);
   if (!claimedJob) {
@@ -188,6 +218,10 @@ export async function runTimelineGenerationJob(jobId: number) {
     if (latest?.retryAt && latest.retryAt.getTime() > claimStartedAtMs) return { outcome: "waiting" as const, retryAt: latest.retryAt };
     return { outcome: "leased" as const };
   }
+  const heartbeat = startTimelineLeaseHeartbeat(async () => {
+    const [updated] = await db.update(timelineGenerationJobs).set({ leaseExpiresAt: new Date(Date.now() + TIMELINE_LEASE_MS) }).where(and(eq(timelineGenerationJobs.id, claimedJob.id), eq(timelineGenerationJobs.leaseToken, leaseToken), eq(timelineGenerationJobs.status, "processing")));
+    return updated.affectedRows === 1;
+  });
   try {
     const startedAtMs = Date.now();
     let workState: Record<string, unknown> = { ...((claimedJob.workState as Record<string, unknown> | null) ?? {}), firstDispatchAtMs: Number((claimedJob.workState as Record<string, unknown> | null)?.firstDispatchAtMs) || startedAtMs };
@@ -209,10 +243,27 @@ export async function runTimelineGenerationJob(jobId: number) {
     let latestStage: TimelineGenerationSliceResult["stage"] = claimedJob.currentStage === "queued" ? "transcribing" : claimedJob.currentStage as Exclude<JobStage, "queued" | "finalizing" | "failed">;
     let unitsCompleted = 0;
     while (Date.now() - startedAtMs < TIMELINE_CALLBACK_WORK_BUDGET_MS) {
-      const result = await processProjectTimelineSlice(claimedJob.userId, claimedJob.projectId, workState);
+      heartbeat.assertOwned();
+      const result = await processProjectTimelineSlice(claimedJob.userId, claimedJob.projectId, workState, async checkpoint => {
+        heartbeat.assertOwned();
+        const [updated] = await db.update(timelineGenerationJobs).set({ workState: checkpoint }).where(and(eq(timelineGenerationJobs.id, claimedJob.id), eq(timelineGenerationJobs.leaseToken, leaseToken), eq(timelineGenerationJobs.status, "processing")));
+        if (updated.affectedRows !== 1) throw new TimelineLeaseLostError();
+        workState = { ...checkpoint };
+      });
+      heartbeat.assertOwned();
       latestStage = result.stage;
       workState = { ...result.workState };
       unitsCompleted += 1;
+      // Deepgram async transcription: the slice submitted the recording by URL
+      // and is waiting for the callback. Park the job in waiting_for_retry with a
+      // far-future retryAt (a safety fallback if the callback never arrives); the
+      // callback route re-queues it the moment the transcript lands.
+      const deepgramPending = (workState as { deepgramPending?: { fallbackRetryAtMs?: number } }).deepgramPending;
+      if (deepgramPending && result.stage !== "completed") {
+        const retryAt = new Date(Number(deepgramPending.fallbackRetryAtMs) || Date.now() + 15 * 60_000);
+        await db.update(timelineGenerationJobs).set({ status: "waiting_for_retry", currentStage: "transcribing", workState, retryAt, lastError: { category: "awaiting_callback", message: "Deepgram is transcribing the full recording in the background; processing resumes automatically when the transcript arrives." }, leaseToken: null, leaseExpiresAt: null }).where(and(eq(timelineGenerationJobs.id, claimedJob.id), eq(timelineGenerationJobs.leaseToken, leaseToken)));
+        return { outcome: "callback_wait" as const, retryAt };
+      }
       const completed = result.stage === "completed";
       await db.update(timelineGenerationJobs).set({ status: completed ? "completed" : "processing", currentStage: mapStage(result.stage), workState, retryAt: null, lastError: null, transientFailureCount: 0, completedAt: completed ? new Date() : null }).where(and(eq(timelineGenerationJobs.id, claimedJob.id), eq(timelineGenerationJobs.leaseToken, leaseToken)));
       if (completed) {
@@ -223,12 +274,17 @@ export async function runTimelineGenerationJob(jobId: number) {
     await db.update(timelineGenerationJobs).set({ status: "queued", currentStage: mapStage(latestStage), workState, leaseToken: null, leaseExpiresAt: null }).where(and(eq(timelineGenerationJobs.id, claimedJob.id), eq(timelineGenerationJobs.leaseToken, leaseToken)));
     return { outcome: "advanced" as const, stage: latestStage, unitsCompleted };
   } catch (error) {
+    if (error instanceof TimelineLeaseLostError) return { outcome: "leased" as const };
+    heartbeat.assertOwned();
     const transientFailureCount = claimedJob.transientFailureCount + 1;
     const retryable = shouldContinueTimelineRecovery(error);
     const retryAt = retryable ? resolveTimelineRetryAt(error, transientFailureCount) : null;
-    await db.update(timelineGenerationJobs).set({ status: retryable ? "waiting_for_retry" : "failed", currentStage: retryable ? claimedJob.currentStage : "failed", transientFailureCount, retryAt, lastError: safeJobError(error), leaseToken: null, leaseExpiresAt: null }).where(and(eq(timelineGenerationJobs.id, claimedJob.id), eq(timelineGenerationJobs.leaseToken, leaseToken)));
+    const [updated] = await db.update(timelineGenerationJobs).set({ status: retryable ? "waiting_for_retry" : "failed", currentStage: retryable ? claimedJob.currentStage : "failed", transientFailureCount, retryAt, lastError: safeJobError(error), leaseToken: null, leaseExpiresAt: null }).where(and(eq(timelineGenerationJobs.id, claimedJob.id), eq(timelineGenerationJobs.leaseToken, leaseToken)));
+    if (updated.affectedRows !== 1) return { outcome: "leased" as const };
     if (!retryable) await db.update(projects).set({ status: "failed", workerState: "error", processingStage: "failed", processingStageStartedAt: new Date() }).where(eq(projects.id, claimedJob.projectId));
     return { outcome: retryable ? "retry_wait" as const : "failed" as const, retryAt, error: safeJobError(error) };
+  } finally {
+    await heartbeat.stop();
   }
 }
 

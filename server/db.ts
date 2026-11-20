@@ -1,6 +1,6 @@
 import { and, desc, eq, inArray } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
-import { geminiApiKeys, groqApiKeys, mediaAssets, projects, timelineApprovals, timelineGenerationJobs, timelineSegments, type InsertUser, users } from "../drizzle/schema";
+import { geminiApiKeys, groqApiKeys, mediaAssets, microsoftTranslatorApiKeys, projects, timelineApprovals, timelineGenerationJobs, timelineSegments, type InsertUser, users } from "../drizzle/schema";
 import { ENV } from "./_core/env";
 import { GEMINI_COOLDOWN_AFTER_REQUEST_MS } from "./geminiPool";
 
@@ -10,6 +10,7 @@ import { canEditValidatedTimeline, planImageSubstitution, planTimelineBoundaryAd
 import { validateTimeline } from "./timelineValidation";
 import { buildProjectProcessingProgress } from "./projectProgress";
 import { narrationTranscriptionSummary } from "./narrationTranscription";
+import { normalizeImageAnalysisFields } from "./imageAnalysisSchema";
 import type { TranscriptionProviderId, VisionSyncProviderId } from "./providerSelection";
 
 let database: ReturnType<typeof drizzle> | null = null;
@@ -73,7 +74,7 @@ export async function getUserMediaStorageUsage(userId: number) {
 export async function listUserProjects(userId: number) {
   const db = await requireDb();
   const [projectRecords, assets, activeGroqKeys, generationJobs] = await Promise.all([
-    db.select().from(projects).where(eq(projects.userId, userId)).orderBy(desc(projects.updatedAt)),
+    db.select().from(projects).where(eq(projects.userId, userId)).orderBy(desc(projects.createdAt), desc(projects.id)),
     db.select({ projectId: mediaAssets.projectId, assetType: mediaAssets.assetType, byteSize: mediaAssets.byteSize, analysisState: mediaAssets.analysisState, analysisJson: mediaAssets.analysisJson }).from(mediaAssets).where(eq(mediaAssets.userId, userId)),
     db.select({ testStatus: groqApiKeys.testStatus, cooldownUntil: groqApiKeys.cooldownUntil, projectVerification: groqApiKeys.projectVerification }).from(groqApiKeys).where(and(eq(groqApiKeys.userId, userId), eq(groqApiKeys.isActive, true))),
     db.select().from(timelineGenerationJobs).where(eq(timelineGenerationJobs.userId, userId)),
@@ -125,8 +126,8 @@ export async function createProjectRecord(userId: number, input: { name: string;
   return { projectId: Number(result[0].insertId) };
 }
 
-export function projectSetupUpdateValues(input: { narrationOriginalName?: string; imageSourcePath?: string; outputPath?: string; readableHoldMode?: "MIN_2_SECONDS" | "NO_MINIMUM"; timelineSyncMode?: "ORDERED_PACING" | "SEMANTIC_WEIGHTED"; transcriptionProvider?: TranscriptionProviderId; visionSyncProvider?: VisionSyncProviderId }) {
-  const values: { narrationOriginalName?: string | null; imageSourcePath?: string | null; outputPath?: string | null; readableHoldMode?: "MIN_2_SECONDS" | "NO_MINIMUM"; timelineSyncMode?: "ORDERED_PACING" | "SEMANTIC_WEIGHTED"; transcriptionProvider?: TranscriptionProviderId; visionSyncProvider?: VisionSyncProviderId } = {};
+export function projectSetupUpdateValues(input: { narrationOriginalName?: string; imageSourcePath?: string; outputPath?: string; readableHoldMode?: "MIN_2_SECONDS" | "NO_MINIMUM"; timelineSyncMode?: "ORDERED_PACING" | "SEMANTIC_WEIGHTED"; transcriptionProvider?: TranscriptionProviderId; visionSyncProvider?: VisionSyncProviderId; manualSync?: boolean }) {
+  const values: { narrationOriginalName?: string | null; imageSourcePath?: string | null; outputPath?: string | null; readableHoldMode?: "MIN_2_SECONDS" | "NO_MINIMUM"; timelineSyncMode?: "ORDERED_PACING" | "SEMANTIC_WEIGHTED"; transcriptionProvider?: TranscriptionProviderId; visionSyncProvider?: VisionSyncProviderId; manualSync?: boolean } = {};
   if (input.narrationOriginalName !== undefined) values.narrationOriginalName = input.narrationOriginalName.trim() || null;
   if (input.imageSourcePath !== undefined) values.imageSourcePath = input.imageSourcePath.trim() || null;
   if (input.outputPath !== undefined) values.outputPath = input.outputPath.trim() || null;
@@ -134,15 +135,111 @@ export function projectSetupUpdateValues(input: { narrationOriginalName?: string
   if (input.timelineSyncMode !== undefined) values.timelineSyncMode = input.timelineSyncMode;
   if (input.transcriptionProvider !== undefined) values.transcriptionProvider = input.transcriptionProvider;
   if (input.visionSyncProvider !== undefined) values.visionSyncProvider = input.visionSyncProvider;
+  if (input.manualSync !== undefined) values.manualSync = input.manualSync;
   return values;
 }
 
-export async function updateProjectSetup(userId: number, projectId: number, input: { narrationOriginalName?: string; imageSourcePath?: string; outputPath?: string; readableHoldMode?: "MIN_2_SECONDS" | "NO_MINIMUM"; timelineSyncMode?: "ORDERED_PACING" | "SEMANTIC_WEIGHTED"; transcriptionProvider?: TranscriptionProviderId; visionSyncProvider?: VisionSyncProviderId }) {
+export async function updateProjectSetup(userId: number, projectId: number, input: { narrationOriginalName?: string; imageSourcePath?: string; outputPath?: string; readableHoldMode?: "MIN_2_SECONDS" | "NO_MINIMUM"; timelineSyncMode?: "ORDERED_PACING" | "SEMANTIC_WEIGHTED"; transcriptionProvider?: TranscriptionProviderId; visionSyncProvider?: VisionSyncProviderId; manualSync?: boolean }) {
   const db = await requireDb();
   const project = await getUserProject(userId, projectId);
   if (!project) throw new Error("Project not found.");
   await db.update(projects).set(projectSetupUpdateValues(input)).where(and(eq(projects.id, projectId), eq(projects.userId, userId)));
   return { success: true } as const;
+}
+
+export function clampQueueDelayMinutes(minutes: number | null | undefined) {
+  if (typeof minutes !== "number" || !Number.isFinite(minutes)) return 0;
+  return Math.max(0, Math.min(1440, Math.round(minutes)));
+}
+
+export async function getUserQueueDelay(userId: number) {
+  const db = await requireDb();
+  const [user] = await db.select({ queueReleaseDelayMinutes: users.queueReleaseDelayMinutes }).from(users).where(eq(users.id, userId)).limit(1);
+  return clampQueueDelayMinutes(user?.queueReleaseDelayMinutes);
+}
+
+export async function updateUserQueueDelay(userId: number, minutes: number) {
+  const db = await requireDb();
+  const clamped = clampQueueDelayMinutes(minutes);
+  await db.update(users).set({ queueReleaseDelayMinutes: clamped }).where(eq(users.id, userId));
+  return { minutes: clamped } as const;
+}
+
+// ---------------------------------------------------------------- Project JSON exports
+
+type ProjectNarrationExport = { projectId: number; projectName: string; provider: string; language: string; text: string; segments: Array<{ id?: number; start: number; end: number; text: string; words?: Array<{ word: string; start: number; end: number }> }> };
+type ProjectImageAnalysisExport = { projectId: number; projectName: string; images: Array<{ sequence: number | null; filename: string; mood: string; setting: string; subject: string; relevance: string; sceneDescription: string; action: string; keywords: string }> };
+type ProjectTranslationExport = { projectId: number; projectName: string; source: string; target: string; lines: Array<{ startMs: number; endMs: number; originalText: string; englishText: string }> };
+type ProjectSyncExport = { projectId: number; projectName: string; audioDurationMs: number; totalImages: number; totalLines: number; clips: Array<{ startMs: number; endMs: number; imageAssetId: number | null; sourceSequence: number | null; narrationText: string; selectionReason: string }> };
+
+export async function getProjectNarrationExport(userId: number, projectId: number): Promise<ProjectNarrationExport | null> {
+  const db = await requireDb();
+  const [project] = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userId))).limit(1);
+  if (!project) return null;
+  const [narration] = await db.select().from(mediaAssets).where(and(eq(mediaAssets.projectId, projectId), eq(mediaAssets.assetType, "narration"))).limit(1);
+  const nj = narration?.analysisJson as Record<string, unknown> | null;
+  const segments = (nj?.segments as ProjectNarrationExport["segments"]) ?? [];
+  return { projectId, projectName: project.name, provider: (nj?.provider as string) ?? "unknown", language: (nj?.language as string) ?? "hi", text: String(nj?.text ?? "").trim(), segments };
+}
+
+export async function getProjectImageAnalysisExport(userId: number, projectId: number): Promise<ProjectImageAnalysisExport> {
+  const db = await requireDb();
+  const [project] = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userId))).limit(1);
+  const images = await db.select().from(mediaAssets).where(and(eq(mediaAssets.projectId, projectId), eq(mediaAssets.assetType, "image")));
+  const sorted = [...images].sort((left, right) => (left.sequenceNumber ?? 0) - (right.sequenceNumber ?? 0));
+  return {
+    projectId,
+    projectName: project?.name ?? `project-${projectId}`,
+    images: sorted.map(image => {
+      const clean = normalizeImageAnalysisFields((image.analysisJson ?? {}) as Record<string, unknown>);
+      return {
+        sequence: image.sequenceNumber,
+        filename: image.originalFilename,
+        mood: String(clean.mood ?? ""),
+        setting: String(clean.setting ?? ""),
+        subject: String(clean.subject ?? ""),
+        relevance: String(clean.relevance ?? ""),
+        sceneDescription: String(clean.sceneDescription ?? ""),
+        action: String(clean.action ?? ""),
+        keywords: String(clean.keywords ?? ""),
+      };
+    }),
+  };
+}
+
+export async function getProjectTranslationExport(userId: number, projectId: number): Promise<ProjectTranslationExport | null> {
+  // Translation results are not currently persisted per-project in the DB.
+  // Return null so the UI can hide this button when no translation data exists.
+  // (If a future change stores englishLines, this function will be updated.)
+  return null;
+}
+
+export async function getProjectSyncExport(userId: number, projectId: number): Promise<ProjectSyncExport | null> {
+  const db = await requireDb();
+  const [project] = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userId))).limit(1);
+  if (!project) return null;
+  const [narration] = await db.select().from(mediaAssets).where(and(eq(mediaAssets.projectId, projectId), eq(mediaAssets.assetType, "narration"))).limit(1);
+  const nj = narration?.analysisJson as Record<string, unknown> | null;
+  const segments = (nj?.segments as Array<{ start: number; end: number; text: string }>) ?? [];
+  const images = await db.select().from(mediaAssets).where(and(eq(mediaAssets.projectId, projectId), eq(mediaAssets.assetType, "image")));
+  const clips = await db.select().from(timelineSegments).where(eq(timelineSegments.projectId, projectId));
+  const imgByAssetId = new Map<number, number>();
+  images.forEach(i => { if (i.id) imgByAssetId.set(i.id, i.sequenceNumber ?? -1); });
+  return {
+    projectId,
+    projectName: project.name,
+    audioDurationMs: project.audioDurationMs ?? 0,
+    totalImages: images.length,
+    totalLines: segments.length,
+    clips: clips.sort((a, b) => a.startMs - b.startMs).map(clip => ({
+      startMs: clip.startMs,
+      endMs: clip.endMs,
+      imageAssetId: clip.imageAssetId ?? null,
+      sourceSequence: clip.imageAssetId !== null ? imgByAssetId.get(clip.imageAssetId) ?? null : null,
+      narrationText: clip.narrationText,
+      selectionReason: clip.selectionReason,
+    })),
+  };
 }
 
 export async function updateProjectZoomSettings(userId: number, projectId: number, input: { enabled: boolean; amountPercent: 3 | 5 | 8 | 12; direction: "IN" | "OUT" | "AUTO"; randomMix?: boolean; crossfadeDurationMs: 0 | 300 | 500 | 800 | 1000 | 1200; transitionType?: "NONE" | "CROSSFADE" | "FADE_BLACK" | "WIPE_LEFT" | "WIPE_RIGHT" | "SLIDE_LEFT" | "SLIDE_RIGHT" | "CIRCLE_OPEN" | "RANDOM"; enabledTransitions?: Array<"CROSSFADE" | "FADE_BLACK" | "WIPE_LEFT" | "WIPE_RIGHT" | "SLIDE_LEFT" | "SLIDE_RIGHT" | "CIRCLE_OPEN">; enabledZoomDirections?: Array<"IN" | "OUT" | "PAN_LEFT" | "PAN_RIGHT" | "DIAGONAL" | "KEN_BURNS"> }) {
@@ -257,6 +354,51 @@ export async function activateGeminiKey(userId: number, keyId: number) {
 export async function removeGeminiKey(userId: number, keyId: number) {
   const db = await requireDb();
   await db.delete(geminiApiKeys).where(and(eq(geminiApiKeys.userId, userId), eq(geminiApiKeys.id, keyId)));
+}
+
+// ---------------------------------------------------------------- Microsoft Translator keys
+
+export async function listVisibleMicrosoftTranslatorKeys(userId: number) {
+  const db = await requireDb();
+  return (await db.select().from(microsoftTranslatorApiKeys).where(eq(microsoftTranslatorApiKeys.userId, userId))).map(record => ({ id: record.id, label: record.label, region: record.region, maskedKey: `${record.keyPrefix}••••••••${record.keySuffix}`, isActive: record.isActive, testStatus: record.testStatus, lastTestedAt: record.lastTestedAt, lastUsedAt: record.lastUsedAt, lastFailureAt: record.lastFailureAt, cooldownUntil: record.cooldownUntil, consecutiveRateLimits: record.consecutiveRateLimits, createdAt: record.createdAt }));
+}
+
+export async function getStoredMicrosoftTranslatorKey(userId: number, keyId: number) {
+  const db = await requireDb();
+  return (await db.select().from(microsoftTranslatorApiKeys).where(and(eq(microsoftTranslatorApiKeys.userId, userId), eq(microsoftTranslatorApiKeys.id, keyId))).limit(1))[0];
+}
+
+export async function saveValidatedMicrosoftTranslatorKey(userId: number, input: { label: string; region: string; keyPrefix: string; keySuffix: string; keyFingerprint: string; encryptedCiphertext: string; encryptionIv: string; encryptionTag: string }) {
+  const db = await requireDb();
+  const duplicate = await db.select({ id: microsoftTranslatorApiKeys.id }).from(microsoftTranslatorApiKeys).where(and(eq(microsoftTranslatorApiKeys.userId, userId), eq(microsoftTranslatorApiKeys.keyFingerprint, input.keyFingerprint))).limit(1);
+  if (duplicate.length > 0) throw new Error("This Microsoft Translator key is already saved in your workspace.");
+  // Every verified Microsoft key joins the rotation pool, same as Gemini keys.
+  await db.insert(microsoftTranslatorApiKeys).values({ ...input, userId, isActive: true, testStatus: "verified", lastTestedAt: new Date() });
+}
+
+export async function recordMicrosoftTranslatorKeyTest(userId: number, keyId: number, testStatus: "verified" | "invalid" | "quota_limited" | "unavailable") {
+  const db = await requireDb();
+  const now = new Date();
+  if (testStatus === "verified") {
+    await db.update(microsoftTranslatorApiKeys).set({ testStatus, lastTestedAt: now, cooldownUntil: null, consecutiveRateLimits: 0 }).where(and(eq(microsoftTranslatorApiKeys.userId, userId), eq(microsoftTranslatorApiKeys.id, keyId)));
+    return;
+  }
+  if (testStatus === "invalid") {
+    await db.update(microsoftTranslatorApiKeys).set({ testStatus, isActive: false, lastTestedAt: now }).where(and(eq(microsoftTranslatorApiKeys.userId, userId), eq(microsoftTranslatorApiKeys.id, keyId)));
+    return;
+  }
+  const cooldownMs = testStatus === "quota_limited" ? 60_000 : GEMINI_BUSY_COOLDOWN_MS;
+  await db.update(microsoftTranslatorApiKeys).set({ testStatus: "verified", lastTestedAt: now, cooldownUntil: new Date(now.getTime() + cooldownMs) }).where(and(eq(microsoftTranslatorApiKeys.userId, userId), eq(microsoftTranslatorApiKeys.id, keyId)));
+}
+
+export async function activateMicrosoftTranslatorKey(userId: number, keyId: number) {
+  const db = await requireDb();
+  await db.update(microsoftTranslatorApiKeys).set({ isActive: true, cooldownUntil: null }).where(and(eq(microsoftTranslatorApiKeys.userId, userId), eq(microsoftTranslatorApiKeys.id, keyId)));
+}
+
+export async function removeMicrosoftTranslatorKey(userId: number, keyId: number) {
+  const db = await requireDb();
+  await db.delete(microsoftTranslatorApiKeys).where(and(eq(microsoftTranslatorApiKeys.userId, userId), eq(microsoftTranslatorApiKeys.id, keyId)));
 }
 
 export async function listVisibleGroqKeys(userId: number) {

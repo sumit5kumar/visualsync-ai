@@ -6,7 +6,10 @@ import { sdk } from "./_core/sdk";
 import { saveRenderedProjectVideo, saveUploadedProjectMedia } from "./db";
 import { storageKeyPath, storagePresignPut, storagePut } from "./storage";
 
-export const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
+// Raised 100MB -> 500MB so long-form narration uploads fit (a ~1-hour WAV is
+// ~210MB; the old 100MB cap rejected it with 413 on both direct + fallback PUT).
+// The direct PUT streams to disk, so this ceiling does not buffer the whole file.
+export const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
 const DIRECT_UPLOAD_TICKET_TTL_MS = 15 * 60 * 1000;
 const safeFilename = (filename: string) => filename.replace(/[^a-z0-9._-]+/gi, "_").replace(/^_+/, "").slice(0, 180) || "upload";
 export const projectMediaBodyParserOptions = { type: () => true, limit: MAX_UPLOAD_BYTES };

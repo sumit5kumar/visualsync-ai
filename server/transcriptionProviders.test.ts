@@ -60,4 +60,15 @@ describe("transcription provider adapters", () => {
     expect(error.retryable).toBe(false);
     expect(error.httpStatus).toBe(401);
   });
+
+  it("classifies a Deepgram 408 request timeout as retryable instead of failing the job", async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () => new Response("request timed out", { status: 408 })) as typeof fetch;
+    try {
+      const adapter = new DeepgramTranscriptionAdapter("test-key");
+      await expect(adapter.transcribe({ bytes: new Uint8Array(4), filename: "part.wav", mimeType: "audio/wav", language: "hi", timeoutMs: 1_000 })).rejects.toMatchObject({ retryable: true, httpStatus: 408 });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

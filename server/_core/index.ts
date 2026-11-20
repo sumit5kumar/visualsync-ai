@@ -6,10 +6,12 @@ import path from "node:path";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { registerLocalAuthRoutes } from "./localAuth";
 import { registerStorageProxy } from "./storageProxy";
+import { registerDeepgramCallbackRoute } from "../deepgramCallbackRoutes";
 import { registerProjectMediaRoutes } from "../projectMediaRoutes";
 import { registerTimelineGenerationScheduleRoutes } from "../timelineGenerationScheduleRoutes";
 import { startLocalScheduler } from "../localScheduler";
 import { setLocalServerPort } from "./localBaseUrl";
+import { configureLongRequestFetch } from "../fetchDispatcher";
 import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
@@ -51,6 +53,7 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 }
 
 async function startServer() {
+  await configureLongRequestFetch();
   await runDatabaseMigrations();
   const app = express();
   const server = createServer(app);
@@ -60,6 +63,7 @@ async function startServer() {
   registerProjectMediaRoutes(app);
   registerTimelineGenerationScheduleRoutes(app);
   registerStorageProxy(app);
+  registerDeepgramCallbackRoute(app);
   registerLocalAuthRoutes(app);
   app.get("/api/health", (_request, response) => {
     response.json({ ok: true, version: SERVER_BUILD_MARKER });

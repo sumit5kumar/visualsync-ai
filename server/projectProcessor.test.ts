@@ -100,9 +100,8 @@ describe("public managed narration URLs", () => {
 });
 
 describe("Gemini batch image analysis", () => {
-  it("sends 10–12 images per Gemini call to match the 1M-token input budget", () => {
-    expect(GEMINI_BATCH_IMAGES_PER_REQUEST).toBeGreaterThanOrEqual(10);
-    expect(GEMINI_BATCH_IMAGES_PER_REQUEST).toBeLessThanOrEqual(12);
+  it("sends 100 images per Gemini call within the 65k output budget", () => {
+    expect(GEMINI_BATCH_IMAGES_PER_REQUEST).toBe(100);
   });
 
   it("instructs Gemini to return a JSON object wrapping one object per image in upload order", () => {

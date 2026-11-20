@@ -112,3 +112,9 @@ temp/
 # Manus version file (auto-generated, not part of source)
 client/public/__manus__/version.json
 .project-config.json
+
+# Uploaded media assets (narration audio + images, multi-GB user data — never commit)
+media/
+
+# Scratch diagnostic / backup scripts and captured outputs (local-only)
+scripts/_*

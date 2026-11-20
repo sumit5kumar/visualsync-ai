@@ -1,5 +1,5 @@
 export const GROQ_API_BASE_URL = "https://api.groq.com/openai/v1";
-export const GROQ_TRANSCRIPTION_MODEL = "whisper-large-v3";
+export const GROQ_TRANSCRIPTION_MODEL = "whisper-large-v3-turbo";
 export const GROQ_VISION_MODEL = "qwen/qwen3.8-27b";
 
 export type GroqKeyStatus = "verified" | "invalid" | "permission_restricted" | "quota_limited" | "request_too_large" | "prompt_error" | "unavailable";
@@ -156,7 +156,22 @@ export class GroqClient {
   constructor(private readonly apiKey: string) {}
 
   private headers(contentType?: string) {
-    return { Authorization: `Bearer ${this.apiKey}`, ...(contentType ? { "Content-Type": contentType } : {}) }; }  private async request(url: string, init: RequestInit, timeoutMs = 60_000) { const startedAt = Date.now(); const controller = new AbortController(); const timeout = setTimeout(() => controller.abort(new DOMException("Groq request timed out.", "TimeoutError")), timeoutMs); try { return { response: await fetch(url, { ...init, signal: controller.signal }), durationMs: Date.now() - startedAt }; } catch (error) { const category: GroqFailureCategory = error instanceof DOMException && error.name === "TimeoutError" ? "timeout" : "network_failure"; throw localError(category === "timeout" ? "Groq transcription timed out." : "Groq could not be reached for this request.", "unavailable", category, Date.now() - startedAt); } finally { clearTimeout(timeout); } }  async testKey(): Promise<GroqKeyTestResult> { try { const { response, durationMs } = await this.request(`${GROQ_API_BASE_URL}/models`, { headers: this.headers("application/json") }, 20_000);
+    return { Authorization: `Bearer ${this.apiKey}`, ...(contentType ? { "Content-Type": contentType } : {}) }; }  private async request(url: string, init: RequestInit, timeoutMs = 60_000) {
+    const startedAt = Date.now();
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(new DOMException("Groq request timed out.", "TimeoutError")), timeoutMs);
+    try {
+      const response = await fetch(url, { ...init, signal: controller.signal });
+      // Keep the deadline active until the provider finishes sending its response body.
+      await response.clone().arrayBuffer();
+      return { response, durationMs: Date.now() - startedAt };
+    } catch (error) {
+      const category: GroqFailureCategory = controller.signal.aborted || error instanceof DOMException && error.name === "TimeoutError" ? "timeout" : "network_failure";
+      throw localError(category === "timeout" ? "Groq transcription timed out." : "Groq could not be reached for this request.", "unavailable", category, Date.now() - startedAt);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }  async testKey(): Promise<GroqKeyTestResult> { try { const { response, durationMs } = await this.request(`${GROQ_API_BASE_URL}/models`, { headers: this.headers("application/json") }, 20_000);
       if (!response.ok) {
         const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null;
         throw classifyGroqError(response, payload?.error?.message ?? "", durationMs);
@@ -228,7 +243,7 @@ export class GroqClient {
   }
 
   async completeSemanticSyncPlan(input: { prompt: string; timeoutMs?: number }) {
-    const { response, durationMs } = await this.request(`${GROQ_API_BASE_URL}/chat/completions`, { method: "POST", headers: this.headers("application/json"), body: JSON.stringify({ model: GROQ_VISION_MODEL, temperature: 0, max_completion_tokens: 1_500, reasoning_effort: "none", reasoning_format: "hidden", messages: [{ role: "user", content: input.prompt }] }) }, input.timeoutMs ?? 90_000); if (!response.ok) { const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null; throw classifyGroqError(response, payload?.error?.message ?? "", durationMs); } const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> }; const content = payload.choices?.[0]?.message?.content?.trim(); if (!content) throw localError("Groq returned no usable semantic sync content.", "unavailable", "unknown", durationMs); return { value: parseGeneratedJsonObject(content, "Groq returned malformed semantic sync JSON.", durationMs, "assignments"), requestMetadata: responseMetadata(response, durationMs, "unknown") }; }  async completePacingPlan(input: { prompt: string; timeoutMs?: number }) { const { response, durationMs } = await this.request(`${GROQ_API_BASE_URL}/chat/completions`, { method: "POST", headers: this.headers("application/json"), body: JSON.stringify({ model: GROQ_VISION_MODEL, temperature: 0, max_completion_tokens: 500, reasoning_effort: "none", reasoning_format: "hidden", messages: [{ role: "user", content: input.prompt }] }) }, input.timeoutMs ?? 60_000);
+    const { response, durationMs } = await this.request(`${GROQ_API_BASE_URL}/chat/completions`, { method: "POST", headers: this.headers("application/json"), body: JSON.stringify({ model: GROQ_VISION_MODEL, temperature: 0, max_completion_tokens: 8_192, reasoning_effort: "none", reasoning_format: "hidden", messages: [{ role: "user", content: input.prompt }] }) }, input.timeoutMs ?? 90_000); if (!response.ok) { const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null; throw classifyGroqError(response, payload?.error?.message ?? "", durationMs); } const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> }; const content = payload.choices?.[0]?.message?.content?.trim(); if (!content) throw localError("Groq returned no usable semantic sync content.", "unavailable", "unknown", durationMs); return { value: parseGeneratedJsonObject(content, "Groq returned malformed semantic sync JSON.", durationMs, "assignments"), requestMetadata: responseMetadata(response, durationMs, "unknown") }; }  async completePacingPlan(input: { prompt: string; timeoutMs?: number }) { const { response, durationMs } = await this.request(`${GROQ_API_BASE_URL}/chat/completions`, { method: "POST", headers: this.headers("application/json"), body: JSON.stringify({ model: GROQ_VISION_MODEL, temperature: 0, max_completion_tokens: 8_192, reasoning_effort: "none", reasoning_format: "hidden", messages: [{ role: "user", content: input.prompt }] }) }, input.timeoutMs ?? 60_000);
     if (!response.ok) { const payload = await response.json().catch(() => null) as { error?: { message?: string } } | null; throw classifyGroqError(response, payload?.error?.message ?? "", durationMs); }
     const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
     const content = payload.choices?.[0]?.message?.content?.trim();
